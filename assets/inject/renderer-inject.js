@@ -443,7 +443,7 @@
   const codexPlusSettingsKey = "codexPlusSettings";
   const codexThreadScrollKey = "codexThreadScroll";
   const codexServiceTierRequestOverrideVersion = "10";
-  const codexAppServerModelRequestPatchVersion = "48";
+  const codexAppServerModelRequestPatchVersion = "49";
   const codexAppServerClientCaptureMarker = "AppServerRequestClient is missing a message dispatcher";
   const codexAppServerClientCaptureAnchor = "async sendRequest(";
   const codexRemoteSessionRecoveryVersion = "8";
@@ -12324,7 +12324,7 @@
   function renderCodexPlusPublishedPane() {
     const state = codexPlusExtensionSources.mine;
     const listing = state.listing;
-    const entries = (listing?.entries || []).filter((entry) => codexPlusExtensionSourceMatches([entry.repo, entry.id, entry.description]));
+    const entries = (listing?.entries || []).filter((entry) => codexPlusExtensionSourceMatches([entry.name, entry.repo, entry.id, entry.description]));
     const cards = entries.map((entry) => {
       const pending = state.busy === entry.repo;
       const facts = [
@@ -12346,7 +12346,7 @@
       return codexPlusExtensionLinkCard({
         url: entry.url,
         icon: codexPlusGithubAvatar(entry.repo),
-        name: entry.id || String(entry.repo || "").split("/")[1] || entry.repo,
+        name: entry.name || entry.id || String(entry.repo || "").split("/")[1] || entry.repo,
         badges,
         description: entry.description || facts,
         title: facts,
@@ -17892,7 +17892,8 @@ ${key} = ${value}`]);
 
   function codexPlusGatewaySignature(payload) {
     return JSON.stringify([
-      (payload?.pool || []).map((entry) => [entry.id, entry.name, entry.baseUrl, entry.protocol, entry.enabled, entry.models, entry.keys]),
+      (payload?.pool || []).map((entry) => [entry.id, entry.name, entry.baseUrl, entry.protocol, entry.enabled,
+        entry.models, entry.keys, entry.modelWindows, entry.contextWindow]),
       payload?.gateway?.bindings?.codex?.enabled,
       payload?.gateway?.bindings?.codex?.model,
       payload?.gateway?.bindings?.codex?.poolExclude,
@@ -18300,7 +18301,14 @@ ${key} = ${value}`]);
           `<button type="button" class="codex-plus-action-button" data-codex-gateway-action="models" ${busy ? "disabled" : ""}>${state.busy === "models" ? "获取中…" : "获取"}</button>`, true),
         testRow,
       ].join(""))}
-      ${managerRow("价格、代理、限速、窗口、模型组", "这些高级项和订阅登录在 Codex # 管理器里设置。")}
+      ${entry?.models?.length ? `<details class="codex-plus-provider-card"><summary>上下文窗口</summary>
+        ${entry.models.map((model) => {
+          const window = entry.modelWindows?.[model] ?? entry.contextWindow;
+          return codexPlusProviderActionLine(model, window ? codexPlusProviderWindowLabel(window) : "默认",
+            `<button type="button" class="codex-plus-action-button" aria-label="${escapeHtml(`编辑 ${model} 的上下文窗口`)}"
+                 data-codex-gateway-action="edit-window" data-model="${escapeHtml(model)}" ${busy ? "disabled" : ""}>编辑</button>`);
+        }).join("")}</details>` : ""}
+      ${managerRow("价格、代理、限速、模型组", "这些高级项和订阅登录在 Codex # 管理器里设置。")}
       ${dangerCard}`;
   }
 
@@ -18386,6 +18394,31 @@ ${key} = ${value}`]);
         renderCodexPlusProviderPage();
         break;
       case "save": await codexPlusGatewaySave(); break;
+      case "edit-window": {
+        if (!await codexPlusGatewayConfirmDiscard()) break;
+        const model = actionNode.dataset.model;
+        const current = entry.modelWindows?.[model];
+        const answer = await codexPlusAsk({
+          title: "供应商上下文窗口",
+          message: `${model}\n适用于使用此供应商模型的会话。留空恢复供应商或模型的默认窗口。`,
+          input: { default: current ? String(current) : "", placeholder: "400K" },
+          options: [{ value: "save", label: "保存" }],
+        });
+        if (!answer) break;
+        const window = codexPlusGatewayModel.parseContextWindow(answer.text);
+        if (window !== null && (!Number.isSafeInteger(window) || window < 1000)) {
+          codexPlusGatewaySetStatus("请输入至少 1000 tokens，例如 400K 或 1M。", "error");
+          break;
+        }
+        const savedEntry = codexPlusGatewaySelected();
+        const windows = { ...savedEntry.modelWindows };
+        if (window === null) delete windows[model];
+        else windows[model] = window;
+        const saved = await codexPlusGatewayMutate("save_gateway_provider_windows",
+          { id: entry.id, windows, fallback: savedEntry.contextWindow ?? null });
+        if (saved) await loadCodexModelCatalog(true);
+        break;
+      }
       case "toggle":
         if (entry) await codexPlusGatewayMutate("set_gateway_provider_enabled", { id: entry.id, enabled: entry.enabled === false }, { success: entry.enabled === false ? `已启用「${entry.name}」。` : `已停用「${entry.name}」。` });
         break;
@@ -24482,6 +24515,7 @@ ${key} = ${value}`]);
     patchStatsig: patchStatsigModelDynamicConfig,
     recordRequest: recordModelListRequest,
     patchMcp: patchMcpModelResponseData,
+    refresh: () => loadCodexModelCatalog(true),
   };
   window.__codexPlusModelCatalogRuntime = codexModelCatalogRuntime;
   let codexModelWhitelistRefreshTimer = 0;
@@ -24671,6 +24705,9 @@ ${key} = ${value}`]);
     const revision = ++codexModelCatalogRevision;
     const current = () => revision === codexModelCatalogRevision
       && window.__codexPlusModelCatalogRuntime === codexModelCatalogRuntime;
+    const latest = () => window.__codexPlusModelCatalogRuntime === codexModelCatalogRuntime
+      ? codexModelCatalogPromise || codexModelCatalogRuntime.failure || codexModelCatalog
+      : codexModelCatalog;
     let identity = "";
     if (codexPlusBackendSettingsLoaded) {
       codexModelCatalogRuntime.source = codexModelSettingsSource(codexPlusBackendSettings);
@@ -24680,7 +24717,7 @@ ${key} = ${value}`]);
     let failedCatalog = null;
     const request = readCodexAppServerPreparation("/codex-model-catalog", {}, timeoutMs)
       .then(async (result) => {
-        if (!current()) return codexModelCatalog;
+        if (!current()) return latest();
         const nextCatalog = result && typeof result === "object" ? result : { status: "failed", models: [] };
         if (!["ok", "not_applied", "not_configured"].includes(nextCatalog.status) || !Array.isArray(nextCatalog.models)) {
           failedCatalog = nextCatalog;
@@ -24705,7 +24742,7 @@ ${key} = ${value}`]);
             sendCodexPlusDiagnostic("model_catalog_fallback_error", { error: String(fallbackError?.message || fallbackError) });
           }
         }
-        if (!current()) return codexModelCatalog;
+        if (!current()) return latest();
         const previousCatalog = codexModelCatalog;
         const changed = JSON.stringify(previousCatalog) !== JSON.stringify(nextCatalog);
         const previousMetadata = previousCatalog.modelMetadata || previousCatalog.model_metadata || {};
@@ -24737,7 +24774,7 @@ ${key} = ${value}`]);
         return codexModelCatalog;
       })
       .catch((error) => {
-        if (!current()) return codexModelCatalog;
+        if (!current()) return latest();
         const failure = { status: "failed", message: String(error?.message || error),
           model: typeof failedCatalog?.model === "string" ? failedCatalog.model : "",
           default_model: typeof failedCatalog?.default_model === "string" ? failedCatalog.default_model : "",
@@ -24963,6 +25000,19 @@ ${key} = ${value}`]);
         changed = true;
       }
     });
+    if (hostId === "local" && codexModelCatalog?.model_provider === "codex-plus-gateway") {
+      const defaultModel = typeof codexModelCatalog.default_model === "string"
+        ? codexModelCatalog.default_model.trim() : "";
+      if (defaultModel) {
+        models.forEach((item) => {
+          const nextDefault = item.model === defaultModel;
+          if (item.isDefault !== nextDefault) {
+            item.isDefault = nextDefault;
+            changed = true;
+          }
+        });
+      }
+    }
     finishModelCollection(models);
     return changed;
   }
@@ -24977,6 +25027,17 @@ ${key} = ${value}`]);
     const matches = profiles.filter((profile) => id && String(profile?.id || "") === id);
     return matches.length === 1 && matches[0]?.relayMode === "pureApi" ? matches[0] : null;
   }
+
+  window.__codexPlusGatewayPickerDefault = (conversationHost, modelHost, teamCatalog) => {
+    if (conversationHost !== "local" || modelHost !== "local" || teamCatalog) return undefined;
+    if (!codexPlusBackendSettingsLoaded) return "";
+    const profile = codexModelCatalogActiveProfile();
+    if (profile?.id !== "codex-plus-gateway") return undefined;
+    if (codexPlusBackendSettings.codexMultiInstance && codexModelCatalog.model_provider === profile.id) {
+      return codexModelCatalog.default_model;
+    }
+    return codexPlusBackendSettings.activeRelayProfilePublic?.model ?? profile.model;
+  };
 
   function codexModelCatalogBelongsToProfile(profile) {
     const profileId = String(profile?.id || "").trim();
@@ -25396,6 +25457,15 @@ ${key} = ${value}`]);
     }, true);
   }
 
+  if (!window.__codexPlusModelSelectionRefreshInstalled) {
+    window.__codexPlusModelSelectionRefreshInstalled = true;
+    window.addEventListener("click", (event) => {
+      if (event.target?.closest?.('[data-model-picker-view] [role="menuitemradio"]')) {
+        void window.__codexPlusModelCatalogRuntime.refresh();
+      }
+    }, true);
+  }
+
   function modelResponseHasPagination(value) {
     return !!value && typeof value === "object"
       && ("nextCursor" in value || "next_cursor" in value);
@@ -25550,8 +25620,9 @@ ${key} = ${value}`]);
     if (!runtime) return null;
     if (runtime.status !== "ok") throw new Error(runtime.message || "读取上下文配置失败，请稍后重新发送");
     const model = codexThreadModelRequestState("", params).model || catalog.model;
+    if (!Object.hasOwn(runtime.models, model)) return null;
     const config = runtime.models[model];
-    return config ? { model, config, signature: codexThreadContextSignature(config) } : null;
+    return { model, config, effectiveWindow: runtime.effectiveWindows?.[model], signature: codexThreadContextSignature(config) };
   }
 
   async function prepareCodexThreadContextStart(method, params, hostId) {
@@ -25599,7 +25670,16 @@ ${key} = ${value}`]);
     const context = await codexThreadRuntimeContext(params);
     if (!context) return null;
     const contexts = window.__codexPlusThreadContexts ||= new Map();
-    if (codexThreadContextMatches(contexts.get(threadId), context)) return null;
+    const observed = window.__codexPlusObservedContextWindows;
+    const observedWindow = observed?.get(threadId);
+    const attempts = window.__codexPlusContextRefreshAttempts ||= new Map();
+    const mismatch = observedWindow !== undefined && context.effectiveWindow !== undefined
+      && observedWindow !== context.effectiveWindow;
+    const target = mismatch ? JSON.stringify([context.signature, context.effectiveWindow]) : null;
+    if (observedWindow === context.effectiveWindow && observedWindow !== undefined) attempts.delete(threadId);
+    // 原生进程可能缓存了旧模型比例。相同目标只为实际差异额外恢复一次。
+    if (codexThreadContextMatches(contexts.get(threadId), context)
+        && (!mismatch || attempts.get(threadId) === target)) return null;
     if (window.__codexPlusConnectionRecoveryPending?.has(threadId)
         || window.__codexPlusContextRefreshPending?.has(threadId)) {
       throw new Error("此会话正在检查连接，请稍后重新发送");
@@ -25612,6 +25692,7 @@ ${key} = ${value}`]);
       // 侧边聊天是 ephemeral 分叉：没有 rollout、不能卸载恢复，上下文已在分叉时写入（#3041）。
       if (read.thread?.ephemeral === true) {
         contexts.set(threadId, context.signature);
+        if (mismatch) attempts.set(threadId, target);
         return null;
       }
       if (!["idle", "notLoaded", "systemError"].includes(read.thread.status.type)) {
@@ -25638,6 +25719,9 @@ ${key} = ${value}`]);
       if (!["idle", "systemError"].includes(resumed.thread.status.type)) throw new Error("会话已开始其他回复，请等待结束后重新发送");
       contexts.set(threadId, context.signature);
       if (contexts.size > 256) contexts.delete(contexts.keys().next().value);
+      if (mismatch) attempts.set(threadId, target);
+      else attempts.delete(threadId);
+      if (observedWindow !== undefined && observed.get(threadId) === observedWindow) observed.delete(threadId);
       sendCodexPlusDiagnostic("thread_model_context_refreshed", { threadId, model: context.model });
       return true;
     } catch (error) {
@@ -25649,6 +25733,7 @@ ${key} = ${value}`]);
       throw error;
     } finally {
       pending.delete(threadId);
+      if (attempts.size > 256) attempts.delete(attempts.keys().next().value);
     }
   }
 
@@ -26526,8 +26611,9 @@ ${key} = ${value}`]);
 
   /** 完整默认身份只读有效配置字段；缺失时不按供应商或目录顺序猜测。 */
   function codexPlusModelPickerDefaultModelName() {
-    const model = typeof codexModelCatalog?.effective_config_model === "string"
-      ? codexModelCatalog.effective_config_model.trim() : "";
+    const configured = codexModelCatalog?.model_provider === "codex-plus-gateway"
+      ? codexModelCatalog.default_model : codexModelCatalog?.effective_config_model;
+    const model = typeof configured === "string" ? configured.trim() : "";
     if (!model) return codexPlusModelPickerText().defaultUnavailable;
     const metadata = codexModelCatalog?.modelMetadata || codexModelCatalog?.model_metadata;
     const entry = metadata?.[model];
@@ -30604,7 +30690,9 @@ ${key} = ${value}`]);
     let isEnabled = () => false;
 
     function inputText(turn) {
-      return (turn?.params?.input || []).filter(x => x.type === 'text').map(x => x.text || '').join('\n');
+      const input = turn?.params?.input?.length ? turn.params.input
+        : (turn?.items || []).filter(item => item?.type === 'userMessage').flatMap(item => item.content || []);
+      return input.filter(x => x?.type === 'text').map(x => x.text || '').join('\n');
     }
     function assistantText(turn) {
       return (turn?.items || []).filter(x => ['assistant', 'agentMessage'].includes(x.type))
@@ -30701,7 +30789,7 @@ ${key} = ${value}`]);
         update(message, done = false, success = false) {
           body.textContent = message;
           title.textContent = done ? success ? '回退完成' : '回退未完成' : '正在回退';
-          stop.hidden = done;
+          stop.hidden = done || record.historyTruncated === true;
           close.hidden = !done;
         }
       };
@@ -30727,6 +30815,7 @@ ${key} = ${value}`]);
       let disposeStarted = () => {};
       const persist = dependencies.saveRun || saveRun;
       const panel = dependencies.panel || statusPanel(record, async () => {
+        if (record.historyTruncated) return;
         cancelled = true;
         if (rollbackTurnId) await m.interruptConversation(threadId, 'user-stop', rollbackTurnId).catch(() => {});
         cancelWait(Error('回退已停止。已经撤销的操作不会自动重做，原对话保留。'));
@@ -30735,10 +30824,10 @@ ${key} = ${value}`]);
       active.set(threadId, record);
       try {
         if (!isEnabled()) throw Error('请先开启实验性轮次回退，原对话保留。');
-        const state = m.getConversation(threadId);
+        const state = await m.getConversation(threadId);
         if (state?.resumeState !== 'resumed' || state.threadRuntimeStatus?.type === 'active') throw Error('请等待本地聊天加载完成且任务结束后再回退。');
         if (state?.historyMode !== 'paginated') throw Error('此会话格式不支持可靠截断，未执行回滚。');
-        if (m.getStreamRole?.(threadId)?.role === 'follower') throw Error('请在拥有此聊天执行权的窗口操作。');
+        if ((await m.getStreamRole?.(threadId))?.role === 'follower') throw Error('请在拥有此聊天执行权的窗口操作。');
         let turns = await m.getCompleteConversationTurns(threadId);
         if (turns.some(t => t.status === 'inProgress')) throw Error('请等待此聊天当前任务结束，再点击回退。');
         let index = turns.findIndex(t => t.turnId === turnId);
@@ -30765,6 +30854,7 @@ ${key} = ${value}`]);
         const originalIds = turns.map(t => t.turnId);
         let completionResolve, completionReject;
         const completed = new Promise((resolve, reject) => { completionResolve = resolve; completionReject = reject; });
+        completed.catch(() => {});
         cancelWait = completionReject;
         // Register before submission: a short turn may complete before sendFollowUpMessage returns.
         disposeStarted = m.addConversationStateCallback?.((id, nextState) => {
@@ -30772,7 +30862,7 @@ ${key} = ${value}`]);
           const latest = m.getLoadedConversationHistoryTurns?.(threadId) || nextState.turns || [];
           for (const t of latest) if (inputText(t).includes(`【Codex 回退执行请求 ${token}】`)) rollbackTurnId = t.turnId;
         }) || (() => {});
-        disposeCompleted = m.addTurnCompletedListener(async event => {
+        disposeCompleted = await m.addTurnCompletedListener(async event => {
           if (event.conversationId !== threadId) return;
           try {
             const current = await m.getCompleteConversationTurns(threadId);
@@ -30780,7 +30870,7 @@ ${key} = ${value}`]);
             if (own && event.turnId === own.turnId) { rollbackTurnId = own.turnId; completionResolve(own); }
           } catch (error) { completionReject(error); }
         });
-        completed.catch(() => {});
+        if (m.validateHistory) await m.validateHistory(threadId, originalIds);
         if (cancelled || !isEnabled()) throw Error('回退已停止，原对话保留。');
         await m.sendFollowUpMessage(threadId, { prompt: record.prompt, turnTrigger: 'user' });
         const ownAfterSend = (await m.getCompleteConversationTurns(threadId)).find(t => inputText(t).includes(`【Codex 回退执行请求 ${token}】`));
@@ -30808,11 +30898,15 @@ ${key} = ${value}`]);
         }
         record.status = 'reverting';
         await persist(record);
+        if (m.validateHistory) await m.validateHistory(threadId, expected);
+        if ((await m.getStreamRole?.(threadId))?.role === 'follower') throw Error('聊天执行权已转移，原对话保留。');
         if (cancelled || !isEnabled()) throw Error('回退已停止，原对话保留。');
-        if (m.getStreamRole?.(threadId)?.role === 'follower') throw Error('聊天执行权已转移，原对话保留。');
         const response = await m.sendRequest('thread/revert', { threadId, beforeTurnId: turnId });
         record.historyTruncated = true;
-        m.applyRevertResponseToConversation({ conversationId: threadId, response, revertedTurns: now.slice(index) });
+        panel.update('后台已截断会话，正在刷新当前窗口。');
+        await persist(record).catch(() => {});
+        await m.applyRevertResponseToConversation({ conversationId: threadId, response,
+          revertedTurns: now.slice(index), retainedTurnId: now[index - 1]?.turnId ?? null });
         record.status = 'complete';
         record.finishedAt = new Date().toISOString();
         // Once the server confirmed the truncation, a report-storage error must not claim it did not happen.
@@ -30820,7 +30914,7 @@ ${key} = ${value}`]);
         panel.update('AI 已报告操作回滚完成，会话已回退到选中轮之前。\n选中轮、后续轮次和回滚请求已移出原会话。恢复记录保存在本机，可导出查看。', true, true);
         return record;
       } catch (error) {
-        if ((cancelled || timedOut) && rollbackTurnId) {
+        if (!record.historyTruncated && (cancelled || timedOut) && rollbackTurnId) {
           await m.interruptConversation(threadId, 'user-stop', rollbackTurnId).catch(() => {});
         }
         record.status = record.historyTruncated ? 'ui-refresh-required' : 'incomplete';
@@ -30828,7 +30922,7 @@ ${key} = ${value}`]);
           ? '后台已截断会话，但界面同步失败。请重新打开此聊天；恢复记录仍保留。'
           : String(error?.message || error);
         await persist(record).catch(() => {});
-        panel.update(record.error, true, false);
+        panel.update(record.error, true, record.historyTruncated === true);
         return record;
       } finally {
         disposeCompleted();
@@ -30837,6 +30931,7 @@ ${key} = ${value}`]);
       }
     }
     const api = {
+      supportsDesktopManager: true,
       setEnabledCheck(check) { isEnabled = check; },
       setSaveCopy(saveCopy) { nativeSaveCopy = typeof saveCopy === 'function' ? saveCopy : null; },
       exportRecord,
@@ -30857,6 +30952,7 @@ ${key} = ${value}`]);
   // 仅接入消息菜单，不改原生模块、安装目录或对第三方拓展开放写 RPC。
   window.__codexPlusTurnRewindMenuCleanup?.();
   const turnRewindMenuMark = "builtin-turn-rewind-menu";
+  let turnRewindMenuDisposed = false;
   let turnRewindObserver = null;
   let turnRewindRefreshTimer = 0;
   let turnRewindSaveServicePromise = null;
@@ -30864,9 +30960,11 @@ ${key} = ${value}`]);
   let turnRewindRegistryLoad = null;
   let turnRewindRegistryModule = null;
   let turnRewindRegistryRetryAt = 0;
+  let turnRewindDesktopServices = null;
+  let turnRewindDesktopServicesLoad = null;
+  let turnRewindDesktopRetryAt = 0;
 
-  // 新版客户端的 React hooks 只暴露会话 facade，写接口仍在已有的原生 manager。
-  // 复用注册表的只读 accessor 与 React 中已有的 scope，不创建 manager，不猜 atom key。
+  // 兼容仍通过 React scope 提供本地 manager 的旧版桌面。
   function discoverTurnRewindRegistryReader() {
     if (!turnRewindRegistryModule || turnRewindRegistryReader) return;
     const candidates = Object.values(turnRewindRegistryModule).filter((value) => {
@@ -30908,6 +31006,151 @@ ${key} = ${value}`]);
     } catch { return false; }
   }
 
+  async function loadTurnRewindDesktopServices() {
+    if (turnRewindDesktopServices || typeof codexHostServices !== "function"
+        || Date.now() < turnRewindDesktopRetryAt) return turnRewindDesktopServices;
+    turnRewindDesktopServicesLoad ||= codexHostServices().then((services) => {
+      turnRewindDesktopServices = services;
+      if (services?.appServerManagers) scheduleTurnRewindMenuRefresh();
+      return services;
+    }).catch(() => {
+      turnRewindDesktopRetryAt = Date.now() + 30000;
+      return null;
+    }).finally(() => { turnRewindDesktopServicesLoad = null; });
+    return turnRewindDesktopServicesLoad;
+  }
+
+  function disposeTurnRewindRpc(resource) {
+    try { resource?.[Symbol.dispose]?.(); } catch { /* 连接断开时资源已释放。 */ }
+  }
+
+  function turnRewindDesktopManager(client, threadId) {
+    let onConversationState;
+    return {
+      getHostId: () => "local",
+      async getConversation(id) {
+        const state = await client.getConversation(id);
+        return state?.id === id && !state.ephemeral && state.threadAccess !== "shared" ? state : null;
+      },
+      async getStreamRole(id) {
+        return { role: await client.hasLocalHistorySubscription(id) ? "owner" : "follower" };
+      },
+      async getCompleteConversationTurns(id) {
+        await client.ensureConversationHistoryLoaded(id, [], { force: true });
+        const history = await client.getLoadedConversationHistory(id);
+        if (history?.isComplete !== true || !Array.isArray(history.turns)
+            || history.turns.some((turn) => turn.itemsPagination?.hasLoadedOldest === false)) {
+          throw Error("无法读取此聊天的完整执行记录，原对话保留。");
+        }
+        return history.turns;
+      },
+      async validateHistory(id, expectedIds) {
+        // 宿主缓存可能落后于其他窗口，或还显示已经截断的轮次。写入前读服务端的轮次 ID。
+        const cursors = new Set();
+        let index = 0, cursor = null;
+        do {
+          const page = await client.sendRequest("thread/turns/list", {
+            threadId: id, cursor, limit: 100, sortDirection: "asc", itemsView: "notLoaded",
+          });
+          if (!Array.isArray(page?.data)) throw Error("无法核对服务端会话历史，原对话保留。");
+          for (const turn of page.data) {
+            if (index >= expectedIds.length || turn.id !== expectedIds[index] || turn.status === "inProgress") {
+              throw Error("服务端会话历史已变化或仍有任务执行，原对话保留。");
+            }
+            index += 1;
+          }
+          cursor = page.nextCursor ?? null;
+          if (cursor !== null && (!page.data.length || cursors.has(cursor))) {
+            throw Error("无法核对服务端会话历史，原对话保留。");
+          }
+          cursors.add(cursor);
+        } while (cursor !== null);
+        if (index !== expectedIds.length) throw Error("服务端会话历史已变化，原对话保留。");
+      },
+      addConversationStateCallback(listener) {
+        onConversationState = listener;
+        return () => { onConversationState = null; };
+      },
+      async addTurnCompletedListener(listener) {
+        const pending = client.subscribe({
+          type: "notification", key: { hostId: "local", threadId },
+          methods: ["item/started", "item/completed", "turn/completed"],
+          listener({ method, params }) {
+            if (params?.threadId !== threadId) return;
+            if (method === "turn/completed" && params.turn?.id) {
+              void listener({ conversationId: threadId, turnId: params.turn.id });
+            } else if (params.item?.type === "userMessage" && params.turnId) {
+              onConversationState?.(threadId, { turns: [{ turnId: params.turnId, items: [params.item] }] });
+            }
+          },
+        });
+        try {
+          const lease = await pending;
+          return () => { disposeTurnRewindRpc(lease); disposeTurnRewindRpc(pending); };
+        } catch (error) {
+          disposeTurnRewindRpc(pending);
+          throw error;
+        }
+      },
+      sendFollowUpMessage: (id, options) => client.sendFollowUpMessage(id, options),
+      interruptConversation: (id, reason, turnId) => client.interruptConversation(id, reason, turnId),
+      sendRequest: (method, params) => client.sendRequest(method, params),
+      async applyRevertResponseToConversation({ conversationId, response, revertedTurns, retainedTurnId }) {
+        if (conversationId !== threadId || response?.thread?.id !== threadId) throw Error("回退响应的会话不匹配。");
+        const removed = new Set(revertedTurns.map((turn) => turn.turnId));
+        const hasRefreshedHistory = async () => {
+          const history = await client.getLoadedConversationHistory(conversationId);
+          if (!Array.isArray(history?.turns) || history.turns.some((turn) => removed.has(turn.turnId))) return false;
+          return retainedTurnId === null ? history.isComplete === true && history.turns.length === 0
+            : history.turns.some((turn) => turn.turnId === retainedTurnId);
+        };
+        const state = await client.getConversation(conversationId);
+        if (state?.resumeState === "resumed" && await hasRefreshedHistory()) return;
+        if (!state || state.threadRuntimeStatus?.type === "active") throw Error("桌面会话当前无法刷新。");
+
+        let coordinator, deferral;
+        try {
+          if (state.resumeState === "resumed" && await client.hasLocalHistorySubscription(conversationId)) {
+            coordinator = await client.getTurnCoordinator();
+            deferral = await coordinator.deferAutomaticTurns(conversationId);
+            const latest = await client.sendRequest("thread/turns/list", {
+              threadId: conversationId, limit: 1, sortDirection: "desc", itemsView: "notLoaded",
+            });
+            const current = await client.sendRequest("thread/read", { threadId: conversationId, includeTurns: false });
+            if (!Array.isArray(latest?.data) || (latest.data[0]?.id ?? null) !== retainedTurnId
+                || latest.data[0]?.status === "inProgress" || current?.thread?.id !== conversationId
+                || current.thread.status?.type !== "idle") {
+              throw Error("服务端会话已变化，无法刷新窗口。");
+            }
+            const stillOwnsHistory = await client.hasLocalHistorySubscription(conversationId);
+            const beforeReset = await client.getConversation(conversationId);
+            if (!stillOwnsHistory || beforeReset?.id !== conversationId || beforeReset.resumeState !== "resumed"
+                || beforeReset.threadRuntimeStatus?.type !== "idle"
+                || beforeReset.unconfirmedTurnSubmissions?.some((turn) => turn.terminal !== true)) {
+              throw Error("桌面会话当前无法刷新。");
+            }
+            // 活动视图重新订阅会合并旧轮次。清掉目标缓存后，现有视图订阅会收到新的历史。
+            await client.discardConversationFromCache(conversationId);
+            try {
+              await client.hydrateBackgroundThreads([conversationId], { includeTurns: true, refreshExisting: true });
+            } finally {
+              if (beforeReset.hasUnreadTurn) await client.markConversationAsUnread(conversationId).catch(() => {});
+            }
+          }
+          const deadline = Date.now() + 8000;
+          do {
+            if (await hasRefreshedHistory()) return;
+            await new Promise((resolve) => setTimeout(resolve, 200));
+          } while (Date.now() < deadline);
+          throw Error("桌面会话尚未同步回退后的历史。");
+        } finally {
+          disposeTurnRewindRpc(deferral);
+          disposeTurnRewindRpc(coordinator);
+        }
+      },
+    };
+  }
+
   function turnRewindMenuOwners(node) {
     const menu = node?.closest?.('[role="menu"]');
     if (!menu) return [];
@@ -30928,7 +31171,7 @@ ${key} = ${value}`]);
 
   // 原生菜单可能经过深层 Radix 包装或 portal。除了菜单自身，使用原生
   // aria-controls / aria-labelledby 的明确关联回到触发按钮，不按 DOM 顺序猜目标。
-  function turnRewindContextFromNode(node, details = {}) {
+  function turnRewindContextFromNode(node, details = {}, identityOnly = false) {
     const identities = new Map();
     const managers = new Set();
     const owners = turnRewindMenuOwners(node);
@@ -30992,20 +31235,25 @@ ${key} = ${value}`]);
         // 原生回答操作栏同时接收 threadId、turnId 和 onFork；它是触发按钮的消息边界。
         // 有明确菜单归属时，不把更上层页面/列表的 props 当成选中的消息。
         if (hasIdentity && (!isOwner || (!messageBoundary && typeof props.onFork === "function"))) {
-          const identity = { threadId, turnId, hostId: props.hostId };
-          identities.set(JSON.stringify([threadId, turnId]), identity);
+          const key = JSON.stringify([threadId, turnId]);
+          const previousHost = identities.get(key)?.hostId;
+          if (previousHost && props.hostId && previousHost !== props.hostId) return null;
+          const identity = { threadId, turnId, hostId: props.hostId || previousHost };
+          identities.set(key, identity);
           if (isOwner) messageBoundary = identity;
         }
-        inspect(props?.value);
-        inspect(props?.scope);
-        for (let hook = fiber.memoizedState, count = 0; hook && count < 48; hook = hook.next, count += 1) {
-          inspect(hook.memoizedState);
+        if (!identityOnly) {
+          inspect(props?.value);
+          inspect(props?.scope);
+          for (let hook = fiber.memoizedState, count = 0; hook && count < 48; hook = hook.next, count += 1) {
+            inspect(hook.memoizedState);
+          }
+          for (let context = fiber.dependencies?.firstContext, count = 0; context && count < 32; context = context.next, count += 1) {
+            inspect(context.memoizedValue);
+          }
         }
-        for (let context = fiber.dependencies?.firstContext, count = 0; context && count < 32; context = context.next, count += 1) {
-          inspect(context.memoizedValue);
-        }
-        if (isOwner && messageBoundary && matchingManagers(messageBoundary.threadId).length === 1) {
-          // 身份已由原生触发按钮及消息操作栏确定，接口也已确认；不再遍历整个应用树。
+        if (isOwner && messageBoundary && (identityOnly || matchingManagers(messageBoundary.threadId).length === 1)) {
+          // 新版通过宿主取得接口，触发按钮一侧只需找到原生回答操作栏。
           details.messageBoundaryResolved = true;
           break;
         }
@@ -31023,6 +31271,7 @@ ${key} = ${value}`]);
     if (details.scanLimitReached || (owners.length === 1 && !details.messageBoundaryResolved) || identities.size !== 1) return null;
     const target = [...identities.values()][0];
     if (target.hostId && target.hostId !== "local") return null;
+    if (identityOnly) return target;
     const matches = matchingManagers(target.threadId);
     details.matchCount = matches.length;
     return matches.length === 1 ? { ...target, manager: matches[0] } : null;
@@ -31031,6 +31280,8 @@ ${key} = ${value}`]);
   async function turnRewindNativeSaveService() {
     if (!turnRewindSaveServicePromise) {
       turnRewindSaveServicePromise = (async () => {
+        const files = (await loadTurnRewindDesktopServices())?.workspaceFiles;
+        if (typeof files?.saveCopy === "function") return files;
         for (const prefix of ["app-shared-", "app-initial-"]) {
           try {
             const module = await loadCodexAppModule(prefix);
@@ -31055,10 +31306,10 @@ ${key} = ${value}`]);
     finally { operation?.[Symbol.dispose]?.(); }
   });
 
-  function turnRewindAvailability(branch) {
+  function turnRewindAvailability(branch, identityOnly = false) {
     if (!codexPlusTurnRewindEnabled()) return { reason: "请先在 Codex # 设置中开启轮次回退。" };
     const details = {};
-    const target = turnRewindContextFromNode(branch, details);
+    const target = turnRewindContextFromNode(branch, details, identityOnly);
     if (!target) {
       const reason = details.scanLimitReached
         ? "消息结构超出当前支持的安全识别范围，未执行回退。"
@@ -31067,6 +31318,9 @@ ${key} = ${value}`]);
         : "无法获取此聊天的原生回退接口，未执行回退。请确认通过最新 Codex # 测试版启动客户端。";
       return { reason, details };
     }
+    if (identityOnly) return codexPlusTurnRewind.getActive(target.threadId)
+      ? { reason: "此聊天已有回退任务。", details }
+      : { target, details };
     codexPlusTurnRewind.registerManager(target.threadId, target.manager);
     return codexPlusTurnRewind.canRun(target.threadId, target.turnId)
       ? { target, details }
@@ -31074,12 +31328,13 @@ ${key} = ${value}`]);
   }
 
   function refreshTurnRewindMenus() {
-    if (!codexPlusTurnRewindEnabled()) return;
-    prepareTurnRewindRegistryReader();
+    if (turnRewindMenuDisposed || !codexPlusTurnRewindEnabled()) return;
+    if (!turnRewindDesktopServices?.appServerManagers) prepareTurnRewindRegistryReader();
     for (const menu of document.querySelectorAll('[role="menu"]')) {
       if (menu.hidden || menu.getAttribute("data-state") === "closed") continue;
       const branch = [...menu.querySelectorAll('[role="menuitem"]')].find(turnRewindIsBranchItem);
       if (!branch) continue;
+      void loadTurnRewindDesktopServices();
       let button = menu.querySelector(`[data-codex-plus-ext="${turnRewindMenuMark}"]`);
       if (!button) {
         button = document.createElement("button");
@@ -31092,11 +31347,27 @@ ${key} = ${value}`]);
         button.addEventListener("click", async (event) => {
           event.preventDefault();
           event.stopPropagation();
+          if (button.disabled) return;
           // 点击时重读 React 身份；菜单节点可被复用，不能信任上次扫描的引用。
           const currentBranch = button.previousElementSibling;
+          const menu = currentBranch?.closest('[role="menu"]');
+          let operation, client;
+          button.disabled = true;
           try {
-            if (!turnRewindIsBranchItem(currentBranch)) throw Error("原生菜单已变化，请关闭菜单后重新打开再试。");
-            const availability = turnRewindAvailability(currentBranch);
+            if (!menu || !turnRewindIsBranchItem(currentBranch)) throw Error("原生菜单已变化，请关闭菜单后重新打开再试。");
+            const original = turnRewindAvailability(currentBranch, true).target;
+            const services = original ? await loadTurnRewindDesktopServices() : null;
+            const desktop = typeof services?.appServerManagers?.open === "function";
+            if (desktop) {
+              if (!codexPlusTurnRewind.supportsDesktopManager) throw Error("轮次回退已更新，请重启 Codex 后重试。");
+              operation = services.appServerManagers.open("local");
+              const connection = await operation;
+              client = connection?.manager;
+              if (connection?.status !== "ready" || !client || await client.getHostId() !== "local") {
+                throw Error("本地会话管理器尚未连接，请稍后重试。");
+              }
+            }
+            const availability = turnRewindAvailability(currentBranch, desktop);
             if (!availability.target) {
               if (typeof sendCodexPlusDiagnostic === "function") {
                 void sendCodexPlusDiagnostic("turn_rewind_unavailable", availability.details || {});
@@ -31104,14 +31375,28 @@ ${key} = ${value}`]);
               throw Error(availability.reason);
             }
             const { target } = availability;
-            button.disabled = true;
+            if (button.previousElementSibling !== currentBranch || currentBranch.closest('[role="menu"]') !== menu
+                || menu.hidden || menu.getAttribute("data-state") === "closed"
+                || (original && (original.threadId !== target.threadId || original.turnId !== target.turnId))) {
+              throw Error("原生菜单已变化，请关闭菜单后重新打开再试。");
+            }
             // 自定义 DOM 项没有 Radix 的 onSelect；关闭原生菜单后释放模态焦点和指针锁。
-            currentBranch.closest('[role="menu"]').dispatchEvent(new KeyboardEvent("keydown", {
+            menu.dispatchEvent(new KeyboardEvent("keydown", {
               key: "Escape", code: "Escape", bubbles: true, cancelable: true,
             }));
-            await codexPlusTurnRewind.run(target.threadId, target.turnId);
+            if (client) {
+              const manager = turnRewindDesktopManager(client, target.threadId);
+              await codexPlusTurnRewind.run(target.threadId, target.turnId, { manager });
+            } else {
+              await codexPlusTurnRewind.run(target.threadId, target.turnId);
+            }
           } catch (error) { showToast(String(error?.message || error), { type: "error" }); }
-          finally { button.disabled = false; scheduleTurnRewindMenuRefresh(); }
+          finally {
+            disposeTurnRewindRpc(client);
+            disposeTurnRewindRpc(operation);
+            button.disabled = false;
+            scheduleTurnRewindMenuRefresh();
+          }
         });
         button.addEventListener("pointerdown", (event) => event.stopPropagation());
         // 原生菜单的键盘事件由其 roving-focus 管理器消费；自己的项显式支持。
@@ -31123,7 +31408,7 @@ ${key} = ${value}`]);
         });
         branch.insertAdjacentElement("afterend", button);
       }
-      const availability = turnRewindAvailability(branch);
+      const availability = turnRewindAvailability(branch, !!turnRewindDesktopServices?.appServerManagers);
       // 保留点击处理，以便接口不可用时解释原因；只在实际启动期间禁用原生按钮。
       button.setAttribute("aria-disabled", String(!availability.target));
       button.style.opacity = availability.target ? "1" : "0.55";
@@ -31132,7 +31417,7 @@ ${key} = ${value}`]);
   }
 
   function scheduleTurnRewindMenuRefresh() {
-    if (turnRewindRefreshTimer) return;
+    if (turnRewindMenuDisposed || turnRewindRefreshTimer) return;
     turnRewindRefreshTimer = setTimeout(() => {
       turnRewindRefreshTimer = 0;
       refreshTurnRewindMenus();
@@ -31148,7 +31433,7 @@ ${key} = ${value}`]);
       document.querySelectorAll(`[data-codex-plus-ext="${turnRewindMenuMark}"]`).forEach((node) => node.remove());
       return;
     }
-    prepareTurnRewindRegistryReader();
+    if (!turnRewindDesktopServices?.appServerManagers) prepareTurnRewindRegistryReader();
     if (!turnRewindObserver && document.body) {
       turnRewindObserver = new MutationObserver((records) => {
         // 自己的菜单项与状态面板都带归属标记，避免注入引起自喂扫描。
@@ -31167,6 +31452,7 @@ ${key} = ${value}`]);
   }
 
   window.__codexPlusTurnRewindMenuCleanup = () => {
+    turnRewindMenuDisposed = true;
     turnRewindObserver?.disconnect();
     clearTimeout(turnRewindRefreshTimer);
     document.querySelectorAll(`[data-codex-plus-ext="${turnRewindMenuMark}"]`).forEach((node) => node.remove());

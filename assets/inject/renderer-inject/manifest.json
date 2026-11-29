@@ -78,7 +78,7 @@
     {
       "name": "44-provider-gateway.js",
       "description": "「供应商」页的网关页签：在 Codex 里管理网关供应商池、接入 / 断开网关（经 /providers/gateway 走管理器的网关命令）",
-      "lines": 714
+      "lines": 747
     },
     {
       "name": "45-remote-control-page.js",
@@ -118,12 +118,12 @@
     {
       "name": "70-model-catalog.js",
       "description": "全局状态、模型目录、模型白名单与解锁",
-      "lines": 1769
+      "lines": 1821
     },
     {
       "name": "71-model-picker-groups.js",
       "description": "原生模型选择器供应商图标与折叠列表双视图、有效默认身份展示",
-      "lines": 2936
+      "lines": 2937
     },
     {
       "name": "80-session-share.js",
@@ -148,12 +148,12 @@
     {
       "name": "85-turn-rewind-controller.js",
       "description": "本地轮次回退执行、恢复记录与失败保护",
-      "lines": 260
+      "lines": 269
     },
     {
       "name": "86-turn-rewind-menu.js",
       "description": "默认关闭的回答菜单回退入口与原生导出适配",
-      "lines": 318
+      "lines": 509
     },
     {
       "name": "85-side-chat-save.js",
