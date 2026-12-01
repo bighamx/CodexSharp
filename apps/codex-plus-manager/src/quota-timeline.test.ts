@@ -117,6 +117,21 @@ test("滚动窗口和小幅重置时间漂移不断线，也不伪造起点", ()
   assert.equal(quotaCycle([], monthly, fixed.observedAtMs, fixed.observedAtMs).current?.fullAt, undefined);
 });
 
+test("重置时间在周期内抖动时，日历按结束时间倒推窗口跨度", () => {
+  const hour = 3_600_000;
+  // 实测：同一个 5 小时窗，本机两个轮询源报的重置时间差了几分钟。
+  const point = (at: number, reset: number, usedPercent: number) =>
+    ({ windowMinutes: 300, observedAtMs: at, resetsAtMs: reset, usedPercent });
+  const samples = [point(8 * hour, 13 * hour, 0), point(8.1 * hour, 13 * hour + 2 * 60_000, 0), point(9 * hour, 13 * hour, 5)];
+  const window = { windowMinutes: 300, usedPercent: 25, resetsAtMs: 13 * hour };
+  const now = 10 * hour;
+  const cycle = quotaCycle(samples, window, now, now);
+  assert.equal(cycle.current?.fullAt, undefined, "抖动时仍不声称满额起点");
+  const [current, ...projected] = quotaCalendarSlots(cycle, 300, now, { start: 0, end: 24 * hour });
+  assert.deepEqual([current.kind, current.start, current.resetAt], ["current", 8 * hour, 13 * hour]);
+  assert.ok(projected.length >= 1 && projected.every(slot => slot.kind === "projected"));
+});
+
 test("短窗口局部放大，段间边界及悬停时间可往返映射", () => {
   const scale = quotaTimeScale(0, 168, { start: 55, end: 60 });
   assert.equal(scale.expanded, true);

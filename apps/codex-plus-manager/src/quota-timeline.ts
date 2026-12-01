@@ -141,6 +141,7 @@ export function quotaCalendarRange(now: number, minutes: number | null, page: nu
 export function quotaCalendarSlots(cycle: ReturnType<typeof quotaCycle>, minutes: number | null, now: number, range: { start: number; end: number }) {
   type Slot = { start?: number; resetAt: number; sample?: QuotaObservation; kind: "current" | "history" | "projected" };
   const slots: Slot[] = [];
+  const length = (minutes ?? 0) * 60_000;
   for (const [index, group] of cycle.cycles.entries()) {
     const sample = group.points.at(-1);
     if (sample?.resetsAtMs == null) continue;
@@ -148,10 +149,16 @@ export function quotaCalendarSlots(cycle: ReturnType<typeof quotaCycle>, minutes
     // 提前重置时，旧周期按下一周期重新观测到的边界收尾。
     const next = cycle.cycles[index + 1];
     const resetAt = next ? Math.min(sample.resetsAtMs, next.fullAt ?? next.points[0].observedAtMs) : sample.resetsAtMs;
-    slots.push({ start: group.fullAt, resetAt, sample, kind });
+    // 满额起点证不出来时（同一个窗口的重置时间在周期内会抖，5 小时窗常有两个轮询源
+    // 相差 10 分钟），按「结束时间 - 窗口长度」画近似条：结束时间是实测的，起点只差
+    // 抖动那几分钟；继续画成标记反而看不出窗口跨度，也就分不清当前窗口在哪。
+    const derived = group.fullAt ?? (length > 0 && resetAt > length ? resetAt - length : undefined);
+    // 前一个窗口的结束时间是下界，条形不回头盖住它。
+    const floor = slots.at(-1)?.resetAt;
+    const start = derived == null ? undefined : floor == null ? derived : Math.max(derived, floor);
+    slots.push({ start: start !== undefined && start < resetAt ? start : undefined, resetAt, sample, kind });
   }
   const current = slots.at(-1);
-  const length = (minutes ?? 0) * 60_000;
   if (current?.kind === "current" && current.start !== undefined && length > 0) {
     if (length >= (range.end - range.start) / 96) {
       const first = Math.max(current.resetAt, current.resetAt + Math.floor((range.start - current.resetAt) / length) * length);
