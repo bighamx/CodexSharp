@@ -667,6 +667,16 @@ impl ReadCursor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // PENDING_BYTES 是进程级全局限额：并行跑写大行的用例会互相挤占预留配额，
+    // 表现为随机一条断言失败（单跑必过）。把这类用例串行化即可，产品逻辑不变。
+    static BIG_LINE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn serial_big_line() -> std::sync::MutexGuard<'static, ()> {
+        BIG_LINE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     use chrono::{Duration, Local};
     use serde_json::{Value, json};
     use std::fs;
@@ -741,6 +751,7 @@ mod tests {
 
     #[test]
     fn local_large_tool_output_keeps_reading_later_usage_under_pressure() {
+        let _serial = serial_big_line();
         for compressed in [false, true] {
             let temp = tempfile::tempdir().unwrap();
             let timestamp = Local::now().to_rfc3339();
@@ -1210,6 +1221,7 @@ mod tests {
 
     #[test]
     fn event_limit_preserves_large_token_before_permanent_memory_rejection() {
+        let _serial = serial_big_line();
         for compressed in [false, true] {
             let temp = tempfile::tempdir().unwrap();
             let timestamp = Local::now().to_rfc3339();
@@ -1394,6 +1406,7 @@ mod tests {
 
     #[test]
     fn oversized_line_is_skipped_across_rounds_and_later_tokens_resume() {
+        let _serial = serial_big_line();
         let temp = tempfile::tempdir().unwrap();
         let text = rollout(SESSION, 1..=6, false);
         let path = fixture(temp.path(), "oversized", false, &text);
