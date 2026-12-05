@@ -462,6 +462,36 @@ fn local_missing_initial_baseline_does_not_assign_lifetime_usage_to_today() {
 }
 
 #[test]
+fn continuation_uses_only_the_parent_copy_covering_its_cutoff() {
+    let mut fixture = Fixture::new();
+    let short = fixture.paged_segment(SESSION, None, vec![fixture.usage(1_000, 1)]);
+    let full = fixture.paged_segment(
+        SESSION, None, vec![fixture.usage(1_000, 1), fixture.usage(2_000, 2)],
+    );
+    fixture.write_paged_segment(BASE_ROLLOUT, &full);
+    let archive = fixture.home.join("sessions").join(format!("rollout-{BASE_ROLLOUT}.jsonl.zst"));
+    fs::write(&archive, zstd::stream::encode_all(short.as_bytes(), 1).unwrap()).unwrap();
+    let child = "00000000-0000-4000-8000-000000000083";
+    fixture.write_paged_segment(NEXT_ROLLOUT, &fixture.paged_segment(
+        child, Some((BASE_ROLLOUT, 3, full.len())), vec![fixture.usage(3_000, 3)],
+    ));
+    let snapshot = fixture.snapshot();
+    let counted = snapshot.events.iter().find(|event| event.session == child).unwrap();
+    assert!(!counted.count_pending && !counted.count_uncertain);
+    assert_eq!(counted.delta.total_tokens, 110);
+    assert_eq!(snapshot.events.len(), 3);
+    // A same-length competing parent still cannot prove the baseline.
+    let mut other_count = fixture.usage(2_000, 2);
+    other_count["payload"]["info"]["total_token_usage"]["input_tokens"] = json!(201);
+    let conflicting = fixture.paged_segment(SESSION, None, vec![fixture.usage(1_000, 1), other_count]);
+    assert_eq!(conflicting.len(), full.len());
+    fs::write(&archive, zstd::stream::encode_all(conflicting.as_bytes(), 1).unwrap()).unwrap();
+    let snapshot = fixture.snapshot();
+    let counted = snapshot.events.iter().find(|event| event.session == child).unwrap();
+    assert!(counted.count_pending || counted.count_uncertain);
+}
+
+#[test]
 fn local_fork_and_revert_bind_physical_prefix_instead_of_later_source_tail() {
     for owner in [SESSION, "00000000-0000-4000-8000-000000000083"] {
         let mut fixture = Fixture::new();
@@ -3483,6 +3513,7 @@ fn damaged_history_preserves_native_proofs_without_unsafe_reclassification() {
         "same",
         "unidentified",
         "pending",
+        "pending-after-record",
         "identity-conflict",
         "inherited",
     ] {
@@ -3518,6 +3549,7 @@ fn damaged_history_preserves_native_proofs_without_unsafe_reclassification() {
             "same" => format!("{}\n\0\0\n", header(SESSION)),
             "unidentified" => "\0\0\n".into(),
             "pending" => "{".into(),
+            "pending-after-record" => format!("{}\n{{", header(OTHER)),
             "identity-conflict" => format!("{}\n{}\n\0\0\n", header(OTHER), header(SESSION)),
             "inherited" => format!(
                 "{}\n{}\n\0\0\n",
@@ -3543,7 +3575,7 @@ fn damaged_history_preserves_native_proofs_without_unsafe_reclassification() {
             assert_eq!(snapshot.events.len(), 1, "{kind}");
             assert_eq!(snapshot.events[0].delta, event.delta, "{kind}");
             assert_eq!(snapshot.events[0].id, event.id, "{kind}");
-            if kind == "complete" {
+            if matches!(kind, "complete" | "pending") {
                 assert_eq!(
                     snapshot.events[0].provider, "supplier-a",
                     "restart={restart}"

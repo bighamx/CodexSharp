@@ -1407,6 +1407,22 @@ mod tests {
     }
 
     #[test]
+    fn growing_first_line_waits_for_eof_before_preserving_proofs() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = fixture(temp.path(), "first-line", false, "{");
+        let mut state = FileState::default();
+        let mut budget = Budget::new(std::iter::empty());
+        assert!(!state.read_with_budget(&path, cutoff(), &mut budget).unwrap());
+        assert!(state.waiting_for_first_line);
+
+        fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b"}\n").unwrap();
+        budget.source_left = 0;
+        assert!(!state.read_with_budget(&path, cutoff(), &mut budget).unwrap());
+        assert!(!state.waiting_for_first_line);
+        assert!(state.read_with_budget(&path, cutoff(), &mut Budget::new(std::iter::empty())).unwrap());
+    }
+
+    #[test]
     fn oversized_line_is_skipped_across_rounds_and_later_tokens_resume() {
         let _serial = serial_big_line();
         let temp = tempfile::tempdir().unwrap();

@@ -70,6 +70,8 @@ pub struct RoutePlan {
     /// 候选为空时，冷却中的 Key（按恢复先后排）：最早的那个很快恢复时，候选循环等一等再试它，
     /// 不马上回本地 429（#2802）。有可用候选时为空。
     pub waiting: Vec<WaitingCandidate>,
+    /// 本次路由沿用的网关 Key 策略：认证失败（401/403）时是否自动停用 Key（#3386）。
+    pub disable_on_auth_error: bool,
 }
 
 /// 冷却中的一个候选与它还要冷却多久。
@@ -551,6 +553,28 @@ pub fn model_entry_window(
                 .and_then(|provider| provider.window_for(&upstream))
         })
         .min()
+}
+
+/// Agent 模型列表里一项的显示名覆盖：它实际会发到的各家里，modelMetadata 写了 display_name 的
+/// 取第一家（与窗口、思考档位同一套成员展开）。都没写返回 None，调用方回落到组名或裸 id。
+pub fn model_entry_display_name(
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    model: &str,
+) -> Option<String> {
+    model_entry_members(gateway, binding, model)
+        .into_iter()
+        .find_map(|(relay, upstream)| {
+            let slug = crate::model_suffix::parse_model_suffix(upstream.trim()).0;
+            let map = crate::relay_config::parse_model_metadata_map(&relay.model_metadata).ok()?;
+            let metadata = map.get(&slug.to_ascii_lowercase())?;
+            metadata
+                .get("display_name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+        })
 }
 
 /// 这一项只发给官方账号供应商时，本机 Codex 官方缓存给这些模型的窗口（取最小）。
@@ -2132,6 +2156,7 @@ fn resolve_plan_with(
         candidates,
         cooling,
         waiting: waiting_candidates,
+        disable_on_auth_error: gateway.key_policy.disable_on_auth_error,
     })
 }
 
@@ -2139,6 +2164,23 @@ fn resolve_plan_with(
 mod tests {
     use super::*;
     use crate::settings::RelayMode;
+
+    #[test]
+    fn model_entry_display_name_prefers_model_metadata_over_bare_id() {
+        // #3444 / #3455：裸模型在 modelMetadata 里写了 display_name 时优先使用它。
+        let mut gateway = gateway("deepseek-v4-pro");
+        gateway.providers[0].relay.model_metadata = serde_json::json!({
+            "deepseek-v4-pro": { "display_name": "DeepSeek V4 Pro Custom" }
+        })
+        .to_string();
+        let binding = gateway.binding(&ToolId::Claude).unwrap().clone();
+        assert_eq!(
+            model_entry_display_name(&gateway, &binding, "deepseek-v4-pro").as_deref(),
+            Some("DeepSeek V4 Pro Custom")
+        );
+        // 没有写 display_name 的模型返回 None，交由调用方回落默认名。
+        assert_eq!(model_entry_display_name(&gateway, &binding, "deepseek-v4-flash"), None);
+    }
 
     #[test]
     fn chat_models_leave_out_video_audio_and_embedding_models() {
