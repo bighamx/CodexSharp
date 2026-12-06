@@ -1,5 +1,46 @@
 # 更新日志
 
+## 2.9.7 - 2026-12-06
+
+本次更新重点扩展了 Computer Use 能力：支持将目标运行时包切换为 **Claude Desktop 原生 Computer Use**（完整提供与官方一致的 41 个 MCP 工具面、系统说明、`app_*` 后台不抢焦点控制与「后台 / 全屏」双向模式切换），并新增 **Antigravity (T3 Code)** 一键接入；同时修复聚合网关 Multi-Agent 协议与重复模型显示、内置模型推理档位元数据、长会话用量历史证据保留及后台恢复慢 CDP 容错等问题。
+
+### 新增与优化
+
+- **Computer Use 支持切换 Claude Desktop 运行时包与完整后台 `app_*` 控制**：在「Computer Use → codex-plus-cu 设置」中新增目标包选择（`Codex (ChatGPT.app)` / `Claude Desktop`，支持自动探测 `Claude.app` 或手动选择提取目录）与运行模式切换（`后台控制` / `全屏控制`）；完整对齐官方 Claude Desktop 的 41 个工具面（14 个不抢焦点后台 `app_*` 工具 + 24 个全屏工具 + `request_full_control` / `release_full_control` / `list_granted_applications`）及系统指引；通过 AX + `app-cu-helper` 两级分发、短命 `--capture-worker` 跨进程锁防多会话 ScreenCaptureKit 死锁、WKWebView 首帧 AX 重试、`keyWindowSpoof` 护航后台输入与 `mode: "replace"` 菜单全选替换、锁屏明确提示以及子进程自动回收保障稳定性。
+- **Computer Use 新增 Antigravity (T3 Code) 接入目标**：自动识别并读写 T3 Code 托管的 Antigravity MCP 配置（`~/.t3/userdata/providers/antigravity/*/config/mcp_config.json`）。
+- **本地开发重启脚本支持固定开发证书签名**：`scripts/relaunch-local.mjs` 支持自动选用本机固定本地开发证书，避免本地重编后反复弹出 macOS TCC 权限提示。
+
+### 修复
+
+- **修复聚合网关丢失 Multi-Agent 协议及展示同供应商重复模型**：保留聚合网关 Multi-Agent 协议配置，并隐藏同供应商下重复出现的模型条目。
+- **修复内置元数据中 5 处与官方文档不符的推理档位**（#3484）：同步修正内置模型元数据与 kimi-k3 默认档位断言。
+- **修复用量历史长会话 Token 证据截断与已验证原生供应商误清理**（#3492、#3493）：跨长 rollout 行保留完整 Token 证据，并保留无关的已验证原生供应商记录。
+- **修复后台恢复期间慢 CDP 响应触发误判**（#3481）：提高后台恢复探测对慢 CDP 回复的容忍度。
+
+## 2.9.6 - 2026-12-05
+
+本次为 Codex Desktop 26.1201+ 紧急适配与功能增强版：修复 Codex 26.1201+ 下 `useScope` 结构变化导致发消息/打开会话报「Codex 界面还没准备好」的问题；新增供应商可选大图压缩（避免截图撑爆上游 413）、Computer Use 接入 BaoCode 与 Google Antigravity、用量历史工具执行元数据与 Skill/MCP 时间轴、可选 SQLite Token 快照读取器，以及 Arch Linux pacman 发布构建；同时修复默认模型切换被目标线程回退覆盖、已登记旧选择导致在用模型从列表消失、供应商前缀模型元数据识别、不可关闭思考的模型误发 `thinking.type=disabled` 报错等一系列问题。
+
+### 新增与优化
+
+- **供应商可选大图压缩，避免截图撑爆上游请求体（413）**（#3174）：在供应商设置中按需开启图片压缩（长边、JPEG 质量与触发阈值可调），经本地服务转发的 Responses / Chat Completions / Anthropic Messages 含图请求会在必要时自动压缩，默认关闭且支持零配置回退。
+- **Computer Use 支持接入 BaoCode 与 Google Antigravity**：新增 BaoCode、Google Antigravity 及 BaoCode 内置 Antigravity 独立接入项，同步写入对应 MCP 配置并对齐最新工具清单。
+- **用量历史新增工具执行元数据与 Skill/MCP 时间轴**（#3407）：面向拓展新增只读 `/usage/executions` 路由，支持按时间范围分页、搜索工具执行状态与历时及 Skill/MCP 分类时间轴（不返回输入输出正文，使用独立 128 MiB 预算与 Token 索引隔离）。
+- **用量历史新增可选 SQLite Token 快照读取与部分终态回执补全**（#3405、#3432）：`/usage/history` 支持通过 `tokenSnapshot: true` 试用独立 SQLite 断点读取器（按 Codex Home 隔离缓存，失败自动回退内存路径）；结合终态响应回执补全供应商归属并保留精确复核结果。
+- **Arch Linux pacman 安装包发布构建**：Release 流程新增 `.pkg.tar.zst`（含完整运行时依赖）构建产物。
+- **升级内置 `claude-local` 至 ClaudeMom v0.1.15**。
+
+### 修复
+
+- **修复 Codex Desktop 26.1201+ 报「Codex 界面还没准备好」无法发消息或打开会话**（#3476，修复 #3465、#3466、#3473、#3474、#3477）：兼容新版 Codex 将 `AppScope` 存在 `useMemo` 二元组 `[scope, deps]` 中的 Hook 形状，同步修复拓展运行时、插件市场、历史轮次恢复、侧边对话保存与原生线程目标同步全部 5 处读取。
+- **修复切换默认模型后启动被目标线程对齐逻辑改回旧模型**（#3463，修复 #3441）：仅当显式默认模型切换来自配置本身时予以保留，不再被目标线程对齐覆盖。
+- **修复已登记旧模型选择导致仍在提供的模型从列表消失**（#3462，修复 #3445）：旧选择失效但模型仍由上游提供时保留其目录项并可正常选用。
+- **修复带供应商前缀的模型 Slug 无法命中内置元数据**（#3478，修复 #3469）：未直接命中时按白名单剥离厂商前缀重试，恢复上下文窗口与能力元数据识别。
+- **修复不可关闭思考的模型收到 `thinking.type=disabled` 报 400**（#3472，修复 #3470）：针对 GLM-5.3/5.4、kimi-k2.7-code 等不支持关闭思考的模型不再注入 `thinking.type=disabled`。
+- **修复供应商配置校验失败提示不显示具体原因**（#3468，修复 #3375）：校验错误透出完整原因链，便于直接定位字段或格式问题。
+- **修复模型合并去重大小写不一致与供应商页重置 Key 状态入口**（#3459）：模型列表合并按大小写不敏感去重，补齐供应商页「重置 Key 状态」桥接调用与关联配置菜单操作。
+- **修复现代 WSL 配置目录识别与模型显示名优先策略**：改进 WSL 目录路径探测、补齐 `skip-git-repo-check` 错误输出并优先使用元数据中的 `display_name`。
+
 ## 2.9.5 - 2026-12-04
 
 本次为兼容性与稳定性修复版：修复 DeepSeek Harness 路由组与同名裸模型在 `cordis.patch.yml` 里名称冲突、Copilot 经 Chat Completions 转发 Claude Desktop 请求时的严格协议与嵌套工具 Schema 清洗、梦皮主题在 Codex 26.1117 原生背景与顶栏上的覆盖兼容；新增「跳过云会话连接」启动开关、「认证失败时自动停用 Key」开关与多 Key 部分停用状态细分提示，并补齐微信连接失败消息计数与脱敏失败记录。

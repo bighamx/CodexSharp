@@ -77,8 +77,12 @@ pub struct GatewayPoolEntry {
     pub strip_responses_image_detail: bool,
     /// 转发前移除 Responses 顶层 `include` 里的 `output.encrypted_content`。
     pub strip_responses_output_encrypted_content: bool,
+    /// 大图压缩：超过阈值的 base64 图片缩放转 JPEG。
+    pub image_compress: bool,
     /// 不向该上游发送 `tool_search` 托管工具（#2868）。
     pub disable_tool_search: bool,
+    /// 供应商级 Multi-Agent 子代理协议默认（"" 自动 / "v1" / "v2"）（#3486）。
+    pub multi_agent: String,
     /// 上次检查时上游有、列表里没有的模型（界面提示新模型）。
     pub upstream_new: Vec<String>,
     /// 上次检查时列表里有、上游已经没有的模型。
@@ -302,7 +306,9 @@ fn pool_entry(
         strip_image_generation_tool: relay.strip_image_generation_tool,
         strip_responses_image_detail: relay.strip_responses_image_detail,
         strip_responses_output_encrypted_content: relay.strip_responses_output_encrypted_content,
+        image_compress: relay.image_compress,
         disable_tool_search: relay.disable_tool_search,
+        multi_agent: relay.multi_agent.clone(),
         upstream_new: upstream.0,
         upstream_gone: upstream.1,
         quota: codex_plus_core::gateway::quota::quota_for_relay(relay),
@@ -2483,7 +2489,9 @@ async fn import_opencode(id: &str, skip_agents: Option<&[String]>, owner: Option
         subscription_policy: None,
         strip_responses_image_detail: None,
         strip_responses_output_encrypted_content: None,
+        image_compress: None,
         disable_tool_search: None,
+        multi_agent: None,
         custom_headers: None,
     };
     apply::create_provider_owned(
@@ -4064,6 +4072,9 @@ pub fn provider_page_gateway_call(command: &str, args: serde_json::Value) -> ser
             "delete_gateway_provider" => to_value(delete_gateway_provider(arg(&args, "id")?)),
             "set_gateway_provider_enabled" => {
                 to_value(set_gateway_provider_enabled(arg(&args, "id")?, arg(&args, "enabled")?))
+            }
+            "reset_gateway_key_health" => {
+                to_value(reset_gateway_key_health(arg(&args, "relayId")?))
             }
             "reorder_gateway_providers" => to_value(reorder_gateway_providers(arg(&args, "ids")?)),
             "add_gateway_provider_key" => to_value(add_gateway_provider_key(arg(&args, "id")?, arg(&args, "key")?)),
