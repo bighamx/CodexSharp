@@ -199,7 +199,8 @@ jobs:
       - name: Build Windows installer
         shell: pwsh
         run: |
-          $version = ($env:RELEASE_TAG).TrimStart("v", "V")
+          # 与 zip 一致：资产名只取上游数字版本，去掉本 fork 的 -sharp.N 后缀。
+          $version = ($env:RELEASE_TAG).TrimStart("v", "V") -replace '-sharp\.\d+$', ''
           # NSIS 的 64 位安装目录与 Chocolatey PATH 更新均需要兼容。
           $candidates = @(
             "${env:ProgramFiles(x86)}\NSIS\makensis.exe",
