@@ -18,6 +18,7 @@ import { mergeRotatedAuthContents, rebaseSettingsEdits } from "./settings-rebase
 import { contextEntriesByKind, dedupeContextEntryList, type CodexContextEntries, type CodexContextEntry, type ContextKind } from "./context-config-text";
 import { MAIN_WINDOW_READY_EVENT, parseTrayRequest, TRAY_REQUEST_EVENT, TRAY_RESULT_EVENT, type TrayRequest, type TrayResult } from "./tray-panel-model";
 import { AppDialogHost, appConfirm } from "./app-dialog";
+import type { Prepared as PreparedCommunityExtension } from "./CommunityExtensionsPanel";
 import { GatewayNavContext, publishGatewayPayload } from "./gateway-store";
 import { CommandPalette, type PaletteCommand } from "./CommandPalette";
 import { SessionsView, sessionDeleteSucceeded } from "./AgentSessions";
@@ -182,6 +183,10 @@ import { lazyNamed, PageFallback, preloadLazyPages } from "./lazy-page";
 import { PageErrorBoundary } from "./page-error-boundary";
 
 // 不常用的页面按需加载（首页、侧栏、Codex 连接 / 多开 / 会话 / MCP 等常用页仍随主界面一起加载）。
+const InstallDialog = lazyNamed(() => import("./CommunityExtensionsPanel"), "InstallDialog");
+// 桥请求走动态 import：面板是大模块，不能被这层静态拖进主包。
+const extensionCommunityRequest = <T,>(action: string, payload?: unknown): Promise<T> =>
+  import("./CommunityExtensionsPanel").then((m) => m.request<T>(action, payload));
 const GatewayPage = lazyNamed(() => import("./GatewayPage"), "GatewayPage");
 const ClaudeProviders = lazyNamed(() => import("./ClaudeProviders"), "ClaudeProviders");
 const HubOverview = lazyNamed(() => import("./HubOverview"), "HubOverview");
@@ -480,6 +485,7 @@ export function App() {
     });
   }, []);
   const [legacyDisconnectOpen, setLegacyDisconnectOpen] = useState(false);
+  const [disconnectBusy, setDisconnectBusy] = useState(false);
   /** 断开本地服务成功后要切到的直连供应商：经本地服务时在列表里点了某个直连供应商的「使用」。 */
   const legacyDisconnectThen = useRef<string | null>(null);
   const [addDirectProviderRequested, setAddDirectProviderRequested] = useState(false);
@@ -507,6 +513,8 @@ export function App() {
   const [dreamSkinCommunityInstalling, setDreamSkinCommunityInstalling] = useState(false);
   const dreamSkinCommunityInstallingRef = useRef(false);
   const [dreamSkinRestartPending, setDreamSkinRestartPending] = useState(false);
+  const [pendingExtensionPrepared, setPendingExtensionPrepared] = useState<PreparedCommunityExtension | null>(null);
+  const pendingExtensionBusyRef = useRef(false);
   const [update, setUpdate] = useState<UpdateResult | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   /** 正在看的拓展页面（route === "extension" 时）。 */
@@ -1094,6 +1102,57 @@ export function App() {
     return result;
   };
 
+  /// 网页拓展一键安装链接（codexplusplus://v1/extension/install?repo=...）：
+  /// 消费待确认链接后切到拓展页、执行 prepare 校验并弹出权限确认框，绝不静默安装。
+  const refreshPendingExtensionInstall = async () => {
+    if (pendingExtensionBusyRef.current) return;
+    pendingExtensionBusyRef.current = true;
+    try {
+      const response = await extensionCommunityRequest<{
+        pending?: { repo?: string; id?: string; channel?: string; source?: string } | null;
+      }>("takePendingLink");
+      const link = response?.pending;
+      if (!link || (!link.repo && !link.id)) return;
+      setRoute("userScripts");
+      showNotice(t("拓展安装"), tf("正在准备安装 {0}，请稍候…", [link.repo || link.id || ""]), "ok");
+      const prepared = (link.channel === "curated" || link.channel === "official") && link.id
+        ? await extensionCommunityRequest<PreparedCommunityExtension>("preparePackage", { id: link.id })
+        : await extensionCommunityRequest<PreparedCommunityExtension>("prepare", { repo: link.repo });
+      setPendingExtensionPrepared(prepared);
+    } catch (error) {
+      showNotice(t("拓展安装失败"), stringifyError(error), "failed");
+    } finally {
+      pendingExtensionBusyRef.current = false;
+    }
+  };
+
+  const cancelPendingExtensionInstall = () => {
+    if (pendingExtensionPrepared) {
+      void extensionCommunityRequest("discard", { token: pendingExtensionPrepared.token }).catch(() => undefined);
+    }
+    setPendingExtensionPrepared(null);
+  };
+
+  const confirmPendingExtensionInstall = async (enable: boolean) => {
+    const target = pendingExtensionPrepared;
+    if (!target) return;
+    setPendingExtensionPrepared(null);
+    try {
+      const result = await extensionCommunityRequest<{ hooksAdded?: boolean; hooksError?: string | null }>("install", {
+        token: target.token,
+        enable,
+        replace: target.conflict !== null,
+      });
+      const parts = [enable ? t("拓展已安装并启用。") : t("拓展已安装，尚未启用，可在「本地拓展」里启用。")];
+      if (result.hooksError) parts.push(tf("Codex 钩子配置未能同步：{0}", [result.hooksError]));
+      else if (result.hooksAdded) parts.push(t("Codex 配置里新增了「Codex # 拓展钩子」，请在 Codex 的 Hooks 设置里信任一次，新开对话生效。"));
+      showNotice(tf("已安装 {0}", [target.name]), parts.join(""), "ok");
+      await refreshSettings(true);
+    } catch (error) {
+      showNotice(t("拓展安装失败"), stringifyError(error), "failed");
+    }
+  };
+
   /// 网页一键换肤（dreamskin:// 链接由系统交给管理器）：确认后下载安装，再按安装出的主题 id 应用。
   /// 主题库和编辑界面已移到 Codex 里，这里只走安装 + 应用两条命令。
   const confirmPendingDreamSkinCommunity = async () => {
@@ -1501,7 +1560,7 @@ export function App() {
   const restartMultiLaunchInstance = async (instance: MultiLaunchInstance) => {
     // #3025: the main process is not a multi-instance. The backend rejects instanceId "main".
     if (multiLaunchInstanceIsMain(instance)) {
-      showNotice(t("重启 Codex 实例"), "主 Codex 请使用顶部的「重启 Codex」。", "failed");
+      showNotice(t("重启 Codex 实例"), t("主 Codex 请使用顶部的「重启 Codex」。"), "failed");
       return;
     }
     if (multiLaunchActionPending) return;
@@ -1519,7 +1578,7 @@ export function App() {
 
   const stopMultiLaunchInstance = async (instance: MultiLaunchInstance) => {
     if (multiLaunchInstanceIsMain(instance)) {
-      showNotice(t("结束 Codex 实例"), "主 Codex 请使用侧栏的「停止 Codex」。", "failed");
+      showNotice(t("结束 Codex 实例"), t("主 Codex 请使用侧栏的「停止 Codex」。"), "failed");
       return;
     }
     if (multiLaunchActionPending) return;
@@ -2681,6 +2740,7 @@ export function App() {
       refreshProviderSyncTargets(true),
       refreshPendingProviderImport(true),
       refreshPendingDreamSkinCommunity(),
+      refreshPendingExtensionInstall(),
     ]);
     void (async () => {
       const startup = await run(() => call<StartupResult>("startup_options"));
@@ -2729,6 +2789,7 @@ export function App() {
       // 窗口被唤起或获得焦点：顺带读一次待确认的网页导入 / 一键换肤。
       void refreshPendingProviderImport(true);
       void refreshPendingDreamSkinCommunity();
+      void refreshPendingExtensionInstall();
     }).then((unlisten) => {
       if (disposed) {
         unlisten();
@@ -2828,6 +2889,7 @@ export function App() {
       if (disposed) return;
       void refreshPendingProviderImport(true);
       void refreshPendingDreamSkinCommunity();
+      void refreshPendingExtensionInstall();
     }).then((unlisten) => {
       if (disposed) unlisten();
       else stopListening = unlisten;
@@ -3642,8 +3704,9 @@ export function App() {
       {legacyDisconnectOpen ? (
         <AgentDisconnectDialog
           agent={{ agent: "codex", name: "Codex" }}
-          busy={false}
+          busy={disconnectBusy}
           onApply={async (previewToken) => {
+            setDisconnectBusy(true);
             try {
               const result = await invoke<GatewayResult>("disable_gateway_binding", { agent: "codex", previewToken });
               await showNotice(result.status === "ok" ? t("已断开本地服务") : t("断开失败"), result.message, result.status === "ok" ? "ok" : "failed");
@@ -3653,10 +3716,13 @@ export function App() {
             } catch (error) {
               await showNotice(t("断开失败"), String(error), "failed");
               return false;
+            } finally {
+              setDisconnectBusy(false);
             }
           }}
           // 没法逐项预览时（接入前没留下实时存档）：确认后完整切换到预览里写明的直连供应商。
           onFullSwitch={async (previewToken) => {
+            setDisconnectBusy(true);
             try {
               const result = await invoke<GatewayResult>("disable_gateway_binding_full_switch", { agent: "codex", previewToken });
               publishGatewayPayload(result);
@@ -3667,6 +3733,8 @@ export function App() {
             } catch (error) {
               await showNotice(t("断开失败"), String(error), "failed");
               return false;
+            } finally {
+              setDisconnectBusy(false);
             }
           }}
           onClose={() => {
@@ -4004,11 +4072,11 @@ export function App() {
                     setSetupRun((run) => run + 1);
                     setSetupOpen(true);
                     setWizardOpen(true);
-                    void navigate(lastMainRoute.current);
+                    void navigate(safeReturnRoute(lastMainRoute.current, hiddenSidebarAgents));
                   }}
                   onOpenTour={() => {
                     // 导览高亮的是主侧栏里的入口，设置模式的侧栏里没有：先回到进设置前的页面再开始，点了马上能看到。
-                    void navigate(lastMainRoute.current);
+                    void navigate(safeReturnRoute(lastMainRoute.current, hiddenSidebarAgents));
                     setTourOpen(true);
                   }}
                   dirty={settingsDirty}
@@ -4104,6 +4172,13 @@ export function App() {
           versionId={pendingDreamSkinCommunity}
           onConfirm={() => void confirmPendingDreamSkinCommunity()}
           onDismiss={() => void dismissPendingDreamSkinCommunity()}
+        />
+      ) : null}
+      {pendingExtensionPrepared ? (
+        <InstallDialog
+          onCancel={cancelPendingExtensionInstall}
+          onInstall={(enable) => void confirmPendingExtensionInstall(enable)}
+          prepared={pendingExtensionPrepared}
         />
       ) : null}
     </div>

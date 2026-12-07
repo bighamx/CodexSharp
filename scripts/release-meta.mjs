@@ -116,7 +116,9 @@ export function compareVersions(a, b) {
 
 function main(argv) {
   const [command, rawVersion] = argv;
-  const version = (rawVersion || "").replace(/^v/i, "");
+  // 本 fork 的 tag 带 -sharp.N 后缀（同一上游版本重发），版本号文件跟上游号一致，
+  // 比较前剥掉后缀；notes 也要用它去 CHANGELOG 里找上游那一节。
+  const version = (rawVersion || "").replace(/^v/i, "").replace(/-sharp\.\d+$/i, "");
   if (!["check", "notes"].includes(command) || !VERSION_PATTERN.test(version)) {
     console.error("用法：node scripts/release-meta.mjs check|notes <版本号>");
     return 2;

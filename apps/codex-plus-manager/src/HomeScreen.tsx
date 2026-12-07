@@ -1,4 +1,4 @@
-// 首页：双卡启动台（Codex / Claude）+ 薄型概览状态条 + 网关拓扑卡（本 fork 保留，上游的赞助卡片区已删）。
+// 首页：双卡启动台（Codex / Claude）+ 薄型概览状态条 + 网关拓扑卡（本 fork 删掉上游的赞助卡片区）。
 import {
   ChevronRight,
   Play,
@@ -139,7 +139,14 @@ export function HomeScreen({
               <div className="home-takeover-title">
                 <span>{t("自动接管 Codex")}</span>
                 {autoTakeoverOn ? <StatusBadge status={takeover.status} label={takeover.label} /> : null}
-                <span className="home-help-tip" title={`${codexOffTip}\n${codexWarnTip}`}>?</span>
+                <button
+                  aria-label={`${codexOffTip} ${codexWarnTip}`}
+                  className="home-help-tip"
+                  title={`${codexOffTip}\n${codexWarnTip}`}
+                  type="button"
+                >
+                  ?
+                </button>
               </div>
               <div className="home-takeover-controls">
                 <label className="switch-row compact relay-master-switch relay-master-switch-compact home-takeover-switch">
@@ -297,7 +304,7 @@ export function HomeScreen({
         </div>
       </CxSection>
 
-      <div className="home-metrics" role="region" aria-label={t("状态")}>
+      <div className="home-metrics" role="region" aria-label={t("快捷概览")}>
         <button className="home-metric" onClick={() => onNavigate("gatewayUsage")} type="button">
           <span className="home-metric-head">
             <span>{t("今日用量")}</span>
@@ -327,7 +334,7 @@ export function HomeScreen({
             <ChevronRight aria-hidden="true" />
           </span>
           <span className="home-metric-val">
-            <strong>{t("万物皆拓展")}</strong>
+            <strong>{t("管理拓展")}</strong>
             <small>{t("界面、工具与钩子")}</small>
           </span>
         </button>
@@ -338,11 +345,12 @@ export function HomeScreen({
             <ChevronRight aria-hidden="true" />
           </span>
           <span className="home-metric-val">
-            <strong>{t("会话")}</strong>
+            <strong>{t("查看会话")}</strong>
             <small>{t("继续或回退本地会话")}</small>
           </span>
         </button>
       </div>
+
 
       <Suspense fallback={<CxCard className="hub-topology-card hub-topology-home">{null}</CxCard>}>
         <HubTopologyCard

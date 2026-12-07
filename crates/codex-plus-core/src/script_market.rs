@@ -42,6 +42,8 @@ pub struct MarketPackage {
     pub tags: Vec<String>,
     pub homepage: String,
     pub icon: String,
+    pub preview: String,
+    pub screenshots: Vec<String>,
     pub updated_at: String,
     /// `owner/repo`。
     pub repo: String,
@@ -412,6 +414,8 @@ fn parse_market_package(raw: &Value) -> Option<MarketPackage> {
         tags: string_list(raw, "tags"),
         homepage: optional_string(raw, "homepage"),
         icon: optional_string(raw, "icon"),
+        preview: optional_string(raw, "preview"),
+        screenshots: string_list(raw, "screenshots"),
         updated_at: market_script_updated_at(raw),
         repo,
         tag: Some(optional_string(raw, "tag")).filter(|tag| !tag.is_empty()),
@@ -502,6 +506,13 @@ pub async fn scan_owner_curated_packages(owner: &str) -> Vec<MarketPackage> {
                 .unwrap_or_default()
                 .to_string(),
             icon: String::new(),
+            // 上游 2.9.7 给市场包加了预览图字段；扫描路径的 codexpp.json 里同样按可选键读。
+            preview: text("preview").unwrap_or_default(),
+            screenshots: manifest
+                .get("screenshots")
+                .and_then(Value::as_array)
+                .map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                .unwrap_or_default(),
             updated_at: item
                 .get("pushed_at")
                 .and_then(Value::as_str)
@@ -648,6 +659,8 @@ pub fn market_packages_payload(manager: &UserScriptManager, manifest: &ScriptMar
                 "tags": package.tags,
                 "homepage": package.homepage,
                 "icon": package.icon,
+                "preview": package.preview,
+                "screenshots": package.screenshots,
                 "updatedAt": package.updated_at,
                 "repo": package.repo,
                 "tag": package.tag,

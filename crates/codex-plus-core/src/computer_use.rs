@@ -3642,6 +3642,10 @@ mod tests {
 
     #[test]
     fn claude_package_can_install_without_codex_runtime() {
+        // 条目里嵌着 state_dir_override()（读进程级环境变量）：并行的用例翻 STATE_DIR_ENV 时
+        // 都持 settings_path_test_guard，这里读两次（安装与校验）也必须持同一把锁，
+        // 否则两次读到的状态目录不同，安装出来的条目会被判成 stale（needs_update）。
+        let _guard = crate::paths::settings_path_test_guard();
         let temp = TempDir::new().unwrap();
         let file = temp.path().join(".claude.json");
         fs::write(&file, "{}").unwrap();

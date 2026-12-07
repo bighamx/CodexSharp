@@ -5,7 +5,7 @@ import { describe, it } from "node:test";
 const source = readFileSync(new URL("../../../assets/inject/renderer-inject/91-extension-rpc.js", import.meta.url), "utf8");
 type Frame = any[];
 
-function runtime() {
+function runtime(options: { middlewareTimeoutMs?: number } = {}) {
   const sent: Frame[] = [];
   const received: Frame[] = [];
   const calls: any[] = [];
@@ -104,7 +104,10 @@ function runtime() {
       await sendRequest("gateway/check", { threadId: params.threadId }, { timeoutMs: 5000 });
     },
     (_key: string, _name: string, run: () => any) => ({ ok: true, value: run() }),
-    40);
+    // 中间件超时按用例可调：默认 40ms 是给「超时后原样发出」那两条用例的；
+    // 靠「队列被一段挂起的 chain 挡住」断言的用例要放大，否则机器负载高时
+    // 墙钟早过了 40ms，队列被超时守卫提前冲掉，断言随机的 0/1 抖动。
+    options.middlewareTimeoutMs ?? 40);
   const api = install();
   const settle = async () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -244,7 +247,7 @@ describe("runtime context through host RPC", () => {
   });
 
   it("waits for an existing push queue, then lets preflight RPC progress", async () => {
-    const env = runtime();
+    const env = runtime({ middlewareTimeoutMs: 5000 });
     let release!: () => void;
     env.interceptors.set("codex/request", true);
     env.state.chain = async (value) => {
@@ -441,7 +444,7 @@ describe("runtime context through host RPC", () => {
   });
 
   it("replans a queued start and turn against the catalog installed before the port drains", async () => {
-    const env = runtime();
+    const env = runtime({ middlewareTimeoutMs: 5000 });
     env.install(new Map([["supplier/model", 272000]]));
     env.subscribe("local");
     let release!: () => void;

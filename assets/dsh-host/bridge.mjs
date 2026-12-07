@@ -47,7 +47,10 @@ const OWN_MCP_PREFIX = 'mcp__codex_plus_dsh__'
 const DAEMON_IDLE_MS = 20 * 60 * 1000
 /** 常驻进程定期检查配置文件是否还在（插件移除、测试目录清理后自行退出）。 */
 const DAEMON_CHECK_MS = 30 * 1000
-const DAEMON_START_TIMEOUT_MS = 5000
+// 常驻进程从 spawn 到 socket 可用的预算。5s 在磁盘慢 / 杀软扫描 / 繁忙 CI 上不够：
+// 超时就退回「本进程临时加载」，插件内存状态不跨事件，长会话里表现为计数归零、
+// agent 对象重建。20s 只影响真正起不来的回退路径，正常机器仍是毫秒级。
+const DAEMON_START_TIMEOUT_MS = 20000
 /** 探测常驻进程是否在听：单次 ping 的等待上限。 */
 const DAEMON_PING_TIMEOUT_MS = 1000
 const DAEMON_REPLY_TIMEOUT_MS = 60 * 1000

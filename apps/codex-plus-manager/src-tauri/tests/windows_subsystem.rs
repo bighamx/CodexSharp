@@ -398,7 +398,9 @@ fn relay_settings_keeps_profile_config_and_auth_files_isolated() {
     assert!(app_tsx.contains("return \"apply_relay_injection\""));
     assert!(app_tsx.contains("const createNewAggregateProfile = (mode: AggregateMode)"));
     assert!(app_tsx.contains("onClick={() => createNewAggregateProfile("));
-    assert!(app_tsx.contains("已打开聚合供应商详情"));
+    // 上游 2.9.7 把「新建聚合/故障转移」挪进 RelayScreen 并换了提示文案：没有可加入的供应商时
+    // 用「再创建聚合供应商」这句拦下来。
+    assert!(app_tsx.contains("再创建聚合供应商"));
     assert!(editing_ts.contains(
         "buildRelayConfigToml(profile, { includeBearerToken: !profile.noAuth, requiresOpenAiAuth: false })"
     ));
