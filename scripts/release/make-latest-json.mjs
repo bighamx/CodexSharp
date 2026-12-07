@@ -10,7 +10,7 @@
 //   node scripts/release/make-latest-json.mjs v2.6.2-sharp.2 --upload
 //
 // 版本号取 tag 里的数字部分（v2.6.2-sharp.2 → 2.6.2），和应用版本一致；
-// 资产只收录本平台安装包与 DMG，其它文件（LICENSE、latest.json 自己）不进列表。
+// 资产收录 Windows 安装包与便携 zip（x64 / arm64），其它文件（LICENSE、SHA256SUMS、latest.json 自己）不进列表。
 
 import { execFileSync } from "node:child_process";
 import { writeFileSync, mkdtempSync } from "node:fs";
@@ -45,9 +45,12 @@ if (!match) {
 }
 const version = match[1];
 
-const keep = /(?:windows-x64-setup\.exe|macos-universal\.dmg)$/i;
+const keep = /-windows-(?:x64|arm64)(?:-setup\.exe|\.zip)$/i;
+// arm64 排最后：不分架构的旧客户端取第一个 setup.exe，按字母序 arm64 会排到 x64 前面。
+const isArm64 = (name) => /-arm64[-.]/i.test(name);
 const assets = view.assets
   .filter((asset) => keep.test(asset.name))
+  .sort((a, b) => Number(isArm64(a.name)) - Number(isArm64(b.name)))
   .map((asset) => ({ name: asset.name, url: asset.url }));
 
 if (!assets.length) {
