@@ -461,9 +461,9 @@ test("首页：状态、概览条、拓扑图；赞助商推荐位已移除，�
   assert.doesNotMatch(home, /featuredAds|topIdentities|adPool|refreshAds/);
   assert.doesNotMatch(home, /赞助商推荐|精选推荐|更多赞助商/);
   assert.doesNotMatch(app, /<HomeScreen[\s\S]*?ads=\{ads\}/);
-  // 拓扑卡沿用总览模块（按需加载的 const 在函数外），首页用宽松尺寸。
+  // 拓扑卡沿用总览模块（按需加载的 const 在函数外），且与总览页共用紧凑布局：不再传 roomy。
   assert.match(appDeclarationSource("HubTopologyCard"), /lazyNamed\(\(\) => import\("\.\/HubOverview"\), "HubTopologyCard"\)/);
-  assert.match(home, /roomy/);
+  assert.doesNotMatch(home, /roomy/);
 });
 
 test("Codex 经本地服务：沿用上次接入设置（「共享」分页里选的那家换成默认模型），切回直连先预览还原", () => {

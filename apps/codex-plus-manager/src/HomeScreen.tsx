@@ -352,13 +352,13 @@ export function HomeScreen({
       </div>
 
 
-      <Suspense fallback={<CxCard className="hub-topology-card hub-topology-home">{null}</CxCard>}>
+      <Suspense fallback={<CxCard className="hub-topology-card">{null}</CxCard>}>
+        {/* 和总览页同一套紧凑布局（不传宽松变体参数），两页图表保持一致。 */}
         <HubTopologyCard
           codex={{ running: codexRunning, providerName: tools.find((tool) => tool.id === "codex")?.activeRelayName ?? null }}
           notify={actions.showMessage}
           onNavigate={(next) => onNavigate(next)}
           onOpenAgent={(agent) => onOpenAgent(agent as ToolId)}
-          roomy
         />
       </Suspense>
     </div>

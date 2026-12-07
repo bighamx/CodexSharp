@@ -481,22 +481,18 @@ function FlowStreamLayer({ routes, paths, pathRefs }: {
 /**
  * 网关拓扑卡：任意 Agent → Codex # → 任意供应商，连线上的光点跟真实请求走。
  *
- * 总览和首页共用。首页传 `roomy`：走旧版（紧凑布局之前）的宽松尺寸，
- * 节点更高、行距更大，正好填上移走推荐位后空出来的地方。
+ * 总览和首页共用同一套紧凑布局：两页图表必须一致，不再提供 roomy 宽松变体。
  */
 export function HubTopologyCard({
   codex,
   notify,
   onNavigate,
   onOpenAgent,
-  roomy = false,
 }: {
   codex: CodexSummary;
   notify: Notify;
   onNavigate: (target: "gateway" | "gatewayProviders" | "gatewayUsage" | "requestLog") => void;
   onOpenAgent: (agent: string) => void;
-  /** 首页用：更大的节点与行距，不做紧凑压缩。 */
-  roomy?: boolean;
 }) {
   const payload = useGatewayPayload(LIVE_REFRESH_MS);
   const usage = useTodayUsage();
@@ -527,8 +523,8 @@ export function HubTopologyCard({
   const poolState = hubPoolState(payload);
   return (
     <>
-    <CxCard className={`hub-topology-card${roomy ? " hub-topology-home" : ""}`}>
-      <HubTopology className={roomy ? "hub-topology-roomy" : "hub-topology-compact"} flow={flow} links={links}>
+    <CxCard className="hub-topology-card">
+      <HubTopology className="hub-topology-compact" flow={flow} links={links}>
         <div className="hub-col">
           <div className="hub-col-head"><span>{t("Agent")}</span><span>{t("请求")}</span></div>
           {agents.map((agent) => (
