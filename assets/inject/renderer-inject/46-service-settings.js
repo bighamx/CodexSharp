@@ -195,11 +195,8 @@
       const isSensevoice = current.provider === "sensevoice" || baseUrl === "local://sensevoice";
       const matchesApiPreset = Object.values(codexPlusDictationPresets)
         .some((item) => item.provider === "api" && item.baseUrl === baseUrl.replace(/\/+$/, ""));
-      // 本 fork 修上游 2.9.7 的回归：这里原来无条件写 provider:"api"，当前已是 api 时会多发一次
-      // 空写入，违反「只发改了的字段」契约（service-settings.test.cjs 第 6 组断言会挂）。
-      const patch = {};
-      if (current.provider !== "api") patch.provider = "api";
-      if (Object.keys(patch).length === 0) return;
+      if (!isSensevoice && !matchesApiPreset && current.provider === "api") return;
+      const patch = { provider: "api" };
       if (isSensevoice) {
         patch.baseUrl = "";
         if (current.model === codexPlusDictationPresets.sensevoice.model) patch.model = "";
