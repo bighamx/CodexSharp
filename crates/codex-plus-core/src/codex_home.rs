@@ -398,7 +398,13 @@ mod tests {
         assert!(!missing.exists());
         let log = std::fs::read_to_string(log_path).unwrap();
         assert!(log.contains("codex_home.explicit_path_missing"));
-        assert_eq!(log.lines().count(), 1, "同一显式路径只记录一次");
+        // 诊断日志路径是进程级全局状态，并行跑其它用例时可能混入无关事件；
+        // 这里只数本事件的行，既验证「同一路径只记一次」，又不被并行写入干扰。
+        let matching = log
+            .lines()
+            .filter(|line| line.contains("codex_home.explicit_path_missing"))
+            .count();
+        assert_eq!(matching, 1, "同一显式路径只记录一次");
         crate::diagnostic_log::set_diagnostic_log_path_for_tests(None);
     }
 

@@ -20,6 +20,7 @@ import {
   type GatewayPayload,
   type RouteRecordView,
   type UsageSummary,
+  allGroups,
 } from "./gateway-model";
 import { hubAgents, hubLinks, hubPoolState, hubProviders, hubTotals, routeRecordsByEntry, successRate, type CodexSummary, type HubLink } from "./hub-overview-model";
 import { APP_LOGO_URL, Avatar, GatewayLoadError, KeyCount, MemberStatusLabel, makeRun, type Notify, type Run } from "./gateway-ui";

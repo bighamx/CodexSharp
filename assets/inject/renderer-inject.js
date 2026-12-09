@@ -3862,6 +3862,7 @@
     [/^同步 live MCP&插件后台任务失败：(.+)$/, "Syncing live MCP & plugins failed in the background: $1"],
     [/^验证失败：(.+)$/, "Verification failed: $1"],
     [/^准备认证失败：(.+)$/, "Preparing credentials failed: $1"],
+    [/^供应商不存在：(.+)$/, "Provider not found: $1"],
     [/^准备认证超过 (\d+) 秒，已放弃$/, "Preparing credentials took longer than $1s; gave up"],
     [/^整轮超过 (\d+) 秒，已中止剩余档位$/, "The whole run exceeded $1s; remaining levels were stopped"],
     [/^(\d+) 秒内没有完成，已放弃这一档$/, "Level did not finish within $1s; skipped"],
@@ -19095,6 +19096,7 @@ ${key} = ${value}`]);
     agentModels: () => agentModels,
     agentName: () => agentName,
     agentPoolProviders: () => agentPoolProviders,
+    allGroups: () => allGroups,
     appendGroupMembers: () => appendGroupMembers,
     averageDuration: () => averageDuration,
     axisLabelIndexes: () => axisLabelIndexes,
@@ -19131,8 +19133,10 @@ ${key} = ${value}`]);
     groupModeDescription: () => groupModeDescription,
     groupModeLabel: () => groupModeLabel,
     groupModelId: () => groupModelId,
+    groupOwner: () => groupOwner,
     groupStickyDescription: () => groupStickyDescription,
     groupStickyLabel: () => groupStickyLabel,
+    groupsForAgent: () => groupsForAgent,
     imageModelLabel: () => imageModelLabel,
     importCandidates: () => importCandidates,
     isDirectProxy: () => isDirectProxy,
@@ -19156,6 +19160,8 @@ ${key} = ${value}`]);
     parseKeyLimit: () => parseKeyLimit,
     parseWeight: () => parseWeight,
     patternMatches: () => patternMatches,
+    payloadForAgent: () => payloadForAgent,
+    payloadForGroupEditor: () => payloadForGroupEditor,
     pendingImportCount: () => pendingImportCount,
     pendingImports: () => pendingImports,
     pickerSections: () => pickerSections,
@@ -19191,6 +19197,7 @@ ${key} = ${value}`]);
     speedOf: () => speedOf,
     splitModels: () => splitModels,
     subscriptionBlockReason: () => subscriptionBlockReason,
+    toGatewayPreset: () => toGatewayPreset,
     toggleFavoriteModel: () => toggleFavoriteModel,
     unlistedModels: () => unlistedModels,
     usageDayStats: () => usageDayStats,
@@ -19673,6 +19680,40 @@ ${count + 1}`;
     };
   }
   var GROUP_MODEL_PREFIX = "group/";
+  function groupOwner(agent) {
+    return agent === "claude-desktop-local" ? "claude-desktop" : agent;
+  }
+  function groupsForAgent(payload, agent) {
+    const owner = groupOwner(agent);
+    return payload?.agentGroups?.find((view) => view.agent === owner)?.groups ?? payload?.groups ?? [];
+  }
+  var agentPayloads = /* @__PURE__ */ new WeakMap();
+  function payloadForAgent(payload, agent) {
+    if (!payload) return payload;
+    const groups = groupsForAgent(payload, agent);
+    if (groups === payload.groups) return payload;
+    let cache2 = agentPayloads.get(payload);
+    if (!cache2) agentPayloads.set(payload, cache2 = /* @__PURE__ */ new Map());
+    let scoped = cache2.get(agent);
+    if (!scoped) cache2.set(agent, scoped = { ...payload, groups });
+    return scoped;
+  }
+  function allGroups(payload) {
+    const seen = /* @__PURE__ */ new Set();
+    const groups = [];
+    for (const group of [...payload?.groups ?? [], ...(payload?.agentGroups ?? []).flatMap((view) => view.groups)]) {
+      if (seen.has(group.id)) continue;
+      seen.add(group.id);
+      groups.push(group);
+    }
+    return groups;
+  }
+  function payloadForGroupEditor(payload, agent) {
+    const scoped = payloadForAgent(payload, agent);
+    if (!scoped) return scoped;
+    const exclude = scoped.gateway.bindings[groupOwner(agent)]?.poolExclude ?? [];
+    return { ...scoped, pool: agentPoolProviders(scoped, exclude) };
+  }
   function groupModelId(id) {
     return `${GROUP_MODEL_PREFIX}${id}`;
   }
@@ -19852,7 +19893,8 @@ ${count + 1}`;
   }
   function groupDisplayName(payload, model) {
     const key = model.trim().toLowerCase();
-    return payload?.groups.find((group) => groupModelId(group.id).toLowerCase() === key)?.name;
+    const found = (groups) => groups.find((group) => groupModelId(group.id).toLowerCase() === key)?.name;
+    return found(payload?.groups ?? []) ?? found(allGroups(payload));
   }
   function modelDisplay(payload, model, exclude = [], selection) {
     const title = model.trim() || agentModels(payload, exclude)[0] || "";
@@ -20135,7 +20177,7 @@ ${count + 1}`;
     const requested = groupDisplayName(payload, record.requestedModel || record.model) ?? (record.requestedModel || record.model);
     const plan = record.planned.map((member) => `${maskAccountName(member.relayName)}/${groupDisplayName(payload, member.model) ?? member.model}`).join(", ");
     if (record.groupId) {
-      const group = payload?.groups.find((item) => item.id === record.groupId);
+      const group = groupsForAgent(payload, agent).find((item) => item.id === record.groupId) ?? allGroups(payload).find((item) => item.id === record.groupId);
       lines.push({ tone: "muted", text: "{0} 请求 {1}，交给模型组「{2}」：{3}", args: [who, requested, group?.name ?? record.groupId, plan] });
       if (record.planned[0]) lines.push({ tone: "step", text: "{0} 排在第一个。", args: [maskAccountName(record.planned[0].relayName)] });
     } else {
@@ -20268,7 +20310,7 @@ ${count + 1}`;
       model: preset.model,
       modelList: preset.modelList ?? (preset.model ? [preset.model] : []),
       section,
-      apiKeyUrl: preset.apiKeyUrl
+      apiKeyUrl: preset.apiKeyUrl || preset.websiteUrl
     };
   }
   function gatewayPresets(sponsors = []) {
@@ -31180,16 +31222,58 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     return codexThreadContextFromCatalog(runtime, useThreadOverride ? threadId : "", model || catalog.model);
   }
 
-  async function prepareCodexThreadContextStart(method, params, hostId) {
+  const codexColdResumeContexts = new WeakMap();
+
+  async function prepareCodexThreadContextStart(method, params, hostId, originalSendRequest = null) {
     if (hostId !== "local" || !codexPerModelContextEnabled()) return params;
     if (method === "send-cli-request-for-host" && params?.method) {
+      const nestedSend = typeof originalSendRequest === "function"
+        ? (nestedMethod, nestedParams, nestedOptions) => originalSendRequest(
+          method,
+          { ...params, method: nestedMethod, params: nestedParams },
+          nestedOptions,
+        )
+        : null;
       const nested = await prepareCodexThreadContextStart(String(params.method), params.params,
-        modelResponseHostId(params, hostId));
+        modelResponseHostId(params, hostId), nestedSend);
       return nested === params.params ? params : { ...params, params: nested };
     }
-    if (!["thread/start", "thread/fork"].includes(method)) return params;
-    const context = await codexThreadRuntimeContext(params);
-    return context ? { ...params, config: { ...params.config, ...context.config } } : params;
+    if (["thread/start", "thread/fork"].includes(method)) {
+      const context = await codexThreadRuntimeContext(params);
+      return context ? { ...params, config: { ...params.config, ...context.config } } : params;
+    }
+    // #3555：重启后用户点开旧会话，原生先发不带 config 的冷 thread/resume 把线程加载成 idle；
+    // 若未在冷打开时一并写入上下文配置，随后的首轮发送（尤其在未观测到 tokenUsage 或有会话覆盖时）
+    // 会被迫 thread/unsubscribe 并等待 60 秒空闲卸载。这里在确认线程为 notLoaded 时直接随冷 resume 注入。
+    if (method === "thread/resume" && typeof originalSendRequest === "function"
+        && !params?.excludeTurns && !params?.config?.model_context_window) {
+      const { threadId } = codexThreadModelRequestState(method, params);
+      if (!threadId || window.__codexPlusThreadContexts?.has(threadId)) return params;
+      try {
+        const read = await originalSendRequest(
+          "thread/read",
+          { threadId, includeTurns: false },
+          codexManagedSessionRecoveryOptions(),
+        );
+        if (read?.thread?.status?.type !== "notLoaded") return params;
+        const modelHint = String(params?.model || read?.thread?.model || "").trim();
+        const context = await codexThreadRuntimeContext(
+          modelHint ? { ...params, threadId, model: modelHint } : { ...params, threadId },
+          true,
+        );
+        if (!context) return params;
+        const nextParams = { ...params, config: { ...params.config, ...context.config } };
+        codexColdResumeContexts.set(nextParams, {
+          threadId,
+          model: context.model,
+          signature: context.signature,
+        });
+        return nextParams;
+      } catch {
+        return params;
+      }
+    }
+    return params;
   }
 
   function noteCodexThreadRuntimeContext(method, params, result, hostId) {
@@ -31197,6 +31281,17 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     if (method === "send-cli-request-for-host" && params?.method) {
       return noteCodexThreadRuntimeContext(String(params.method), params.params, result,
         modelResponseHostId(params, hostId));
+    }
+    if (method === "thread/resume") {
+      const cold = params ? codexColdResumeContexts.get(params) : null;
+      if (!cold) return;
+      codexColdResumeContexts.delete(params);
+      const actualModel = String(result?.model || result?.thread?.model || "").trim();
+      if (actualModel && actualModel !== cold.model) return;
+      const contexts = window.__codexPlusThreadContexts ||= new Map();
+      contexts.set(cold.threadId, cold.signature);
+      if (contexts.size > 256) contexts.delete(contexts.keys().next().value);
+      return;
     }
     const state = codexThreadModelRequestState(method, params, result);
     if (!state.threadId || !["thread/start", "thread/fork"].includes(method)
@@ -31408,7 +31503,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         providerRefreshFailed, originalSendRequest, options?.__codexPlusProviderResume, client);
       const connectionParams = await prepareCodexManagedSessionConnection(String(method || ""),
         resumeParams, client.hostId, originalSendRequest);
-      const nextParams = await prepareCodexThreadContextStart(String(method || ""), connectionParams, client.hostId);
+      const nextParams = await prepareCodexThreadContextStart(String(method || ""), connectionParams, client.hostId, originalSendRequest);
       const gatewayGeneration = await prepareCodexGatewayReconnect(String(method || ""), nextParams, client.hostId, originalSendRequest);
       const modelContextRefresh = await refreshCodexThreadModelBeforeTurn(
         client,
@@ -31668,7 +31763,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       // 直接 enqueueRequest → createRequest，所以统一挂在下面的 createRequest 上，每个请求只经过一次。
       const connectionParams = await prepareCodexManagedSessionConnection(String(method || ""),
         resumeParams, client.hostId, originalSendRequest.bind(client));
-      const nextParams = await prepareCodexThreadContextStart(String(method || ""), connectionParams, client.hostId);
+      const nextParams = await prepareCodexThreadContextStart(String(method || ""), connectionParams, client.hostId, originalSendRequest.bind(client));
       const gatewayGeneration = await prepareCodexGatewayReconnect(String(method || ""), nextParams, client.hostId, originalSendRequest.bind(client));
       const modelContextRefresh = await refreshCodexThreadModelBeforeTurn(
         client,

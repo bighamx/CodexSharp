@@ -35,6 +35,7 @@ pub mod codex_local_storage;
 pub mod codex_sqlite;
 pub mod browser_use;
 pub mod computer_use;
+pub mod deepseek_tools;
 pub mod dsh_plugins;
 pub mod extension_curation;
 pub mod extension_discovery;
@@ -156,6 +157,7 @@ pub mod whale;
 pub mod whale_full;
 pub mod work_view;
 pub mod wsl_network;
+pub mod wsl_sync;
 pub(crate) mod xai_responses;
 // 不加 `#[cfg(windows)]`：模块内部各项已各自标注平台门控，在非 Windows 平台上
 // 是一个只含少数无平台依赖项（如 current_process_is_elevated 的桩实现）的空模块。

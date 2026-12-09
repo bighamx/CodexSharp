@@ -9,6 +9,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
 import { open, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { Languages, Moon, Rocket, Sun, AppWindow } from "lucide-react";
+import { loadCachedAds, saveCachedAds } from "./ads-cache";
 import { setSponsorAds } from "./sponsor-store";
 import { keepUserScriptRuntime, managerExtensionPages, managerPageOverrideConflicts, managerPageOverrides, type ManagerExtensionPage } from "./extension-manager-pages";
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type SetStateAction } from "react";
@@ -129,6 +130,7 @@ import {
   contextEntriesFromSettings,
   contextSelectionForAllEntries,
   defaultSettings,
+  enhancementPlatform,
   isSuccessStatus,
   normalizeSettings,
   SettingsAutoSave,
@@ -582,7 +584,7 @@ export function App() {
     percent: 0,
     message: t("尚未运行安装包更新。"),
   });
-  const [ads, setAds] = useState<AdsResult | null>(null);
+  const [ads, setAds] = useState<AdsResult | null>(() => loadCachedAds());
   const [scriptMarket, setScriptMarket] = useState<ScriptMarketResult | null>(null);
   const [launchForm, setLaunchForm] = useState({
     appPath: "",
@@ -2175,8 +2177,11 @@ export function App() {
   const refreshAds = async (silent = false) => {
     const result = await run(() => call<AdsResult>("load_ads"));
     if (result) {
-      setAds(result);
-      setSponsorAds(result);
+      if (isSuccessStatus(result.status)) {
+        setAds(result);
+        setSponsorAds(result);
+        saveCachedAds(result);
+      }
       if (!silent) showResultNotice(t("推荐内容"), result, { silentSuccess: true });
     }
   };
@@ -3081,15 +3086,30 @@ export function App() {
       chooseCodexAppPath: async (mode: "folder" | "file") => {
         let selected: unknown;
         try {
+          const fileDialogOptions = enhancementPlatform === "windows"
+            ? {
+                directory: false,
+                multiple: false,
+                title: t("选择 Codex.exe"),
+                filters: [{ name: t("Codex 应用"), extensions: ["exe"] }],
+              }
+            : enhancementPlatform === "macos"
+              ? {
+                  directory: false,
+                  multiple: false,
+                  title: t("选择 Codex.app"),
+                  filters: [{ name: t("Codex 应用"), extensions: ["app"] }],
+                }
+              : {
+                  // Linux 下可执行文件通常无后缀（如 /usr/lib/chatgpt/ChatGPT、~/.nix-profile/bin/chatgpt），不设扩展名过滤（#3557）。
+                  directory: false,
+                  multiple: false,
+                  title: t("选择可执行文件"),
+                };
           selected = await open(
             mode === "folder"
               ? { directory: true, multiple: false, title: t("选择 Codex 应用目录") }
-              : {
-                  directory: false,
-                  multiple: false,
-                  title: t("选择 Codex.exe 或 Codex.app"),
-                  filters: [{ name: t("Codex 应用"), extensions: ["exe", "app"] }],
-                },
+              : fileDialogOptions,
           );
         } catch (error) {
           // Surface plugin failures (e.g. missing capability permission) so the

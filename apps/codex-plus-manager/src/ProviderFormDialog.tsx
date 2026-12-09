@@ -3,7 +3,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
-import { ChevronDown, Eye, EyeOff, Pencil, Plus, RefreshCw, Search, Star, X } from "lucide-react";
+import { ChevronDown, ExternalLink, Eye, EyeOff, Pencil, Plus, RefreshCw, Search, Star, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { AppSelect } from "./AppSelect";
@@ -66,8 +66,10 @@ export function ProviderFormDialog({
   agentPicks,
   windowsEntry,
   onEditWindows: onEditWindowsProp,
+  onRefreshQuota,
   keyList,
   accessField,
+  resetCredits,
   submitLabel,
   defaultProtocol,
   renderTabs,
@@ -87,6 +89,8 @@ export function ProviderFormDialog({
   keyList?: ReactNode;
   /** 编辑时接在 API Key 下面的「访问令牌」一行（new-api 查账户余额用，自带保存）。 */
   accessField?: ReactNode;
+  onRefreshQuota?: () => void;
+  resetCredits?: ReactNode;
   /** 自定义提交按钮文案（新建默认按调用方语境显示「添加供应商」或「添加到共享供应商」）。 */
   submitLabel?: string;
   /** 自定义新建时的默认协议（如 Codex 传 responses，Claude 传 anthropicMessages）。 */
@@ -269,7 +273,12 @@ export function ProviderFormDialog({
   }, [autoFetchSignature, picker]);
 
   const title = form.mode === "edit" ? tf("编辑 {0}", [maskAccountName(form.entry.name)]) : preset ? tf("添加 {0}", [preset.name]) : t("添加自定义供应商");
-  const subtitle = subscriptionEditing ? t("ChatGPT 订阅账号") : preset?.apiKeyUrl ? tf("在 {0} 获取 Key", [presetHost(preset.apiKeyUrl)]) : editing ? tf("现有 {0} 个 Key", [form.entry.keyCount]) : t("任意 OpenAI / Anthropic / Gemini 兼容接口");
+  const keyUrl = !subscriptionEditing && preset?.apiKeyUrl && /^https?:\/\/\S+$/i.test(preset.apiKeyUrl.trim()) ? preset.apiKeyUrl.trim() : "";
+  const openKeyUrl = () => {
+    if (!keyUrl) return;
+    void invoke("open_external_url", { url: keyUrl }).catch(() => undefined);
+  };
+  const subtitle = subscriptionEditing ? t("ChatGPT 订阅账号") : keyUrl ? tf("在 {0} 获取 Key", [presetHost(keyUrl)]) : editing ? tf("现有 {0} 个 Key", [form.entry.keyCount]) : t("任意 OpenAI / Anthropic / Gemini 兼容接口");
   // 编辑时已保存的 Key 只列打码后的样子，增删、替换在共享供应商详情的「Key」一行里单独做（#2782）；
   // 旧版后端没给 Key 列表时仍是「留空表示不改」的输入框。
   const savedKeys = form.mode === "edit" ? form.entry.keys ?? [] : [];
@@ -304,13 +313,21 @@ export function ProviderFormDialog({
           {preset || editing ? <Avatar baseUrl={draft.baseUrl} name={preset?.name ?? draft.name} /> : <span className="gw-avatar gw-avatar-plus"><Plus className="h-4 w-4" /></span>}
           <div>
             <strong id={titleId}>{title}</strong>
-            <small>{subtitle}</small>
+            {keyUrl ? (
+              <button className="pf-head-link" onClick={openKeyUrl} title={keyUrl} type="button">
+                <span>{subtitle}</span>
+                <ExternalLink aria-hidden="true" />
+              </button>
+            ) : (
+              <small>{subtitle}</small>
+            )}
           </div>
           <button aria-label={t("关闭")} className="pf-icon" onClick={() => void requestClose()} type="button"><X /></button>
         </header>
         {renderTabs?.((action) => void confirmAction(action))}
 
         <div className="pf-body">
+          {subscriptionEditing ? resetCredits : null}
           <section className="pf-section">
             <h4>{t("连接")}</h4>
             <div className="pf-grid">
@@ -344,16 +361,28 @@ export function ProviderFormDialog({
               <div className="pf-field-head">
                 <span>{t("API Key")} <small>{keyHint}</small></span>
                 {savedKeys.length ? null : (
-                  <button
-                    className="pf-link"
-                    onClick={() => {
-                      setKeyRowIds((previous) => [...previous, makeKeyRowId()]);
-                      setDraft((previous) => withKeys(previous, [...draftKeys(previous), ""]));
-                    }}
-                    type="button"
-                  >
-                    <Plus />{t("再加一个 Key")}
-                  </button>
+                  <div className="pf-field-actions">
+                    {keyUrl ? (
+                      <button
+                        className="pf-link"
+                        onClick={openKeyUrl}
+                        title={keyUrl}
+                        type="button"
+                      >
+                        <ExternalLink aria-hidden="true" />{t("获取 Key")}
+                      </button>
+                    ) : null}
+                    <button
+                      className="pf-link"
+                      onClick={() => {
+                        setKeyRowIds((previous) => [...previous, makeKeyRowId()]);
+                        setDraft((previous) => withKeys(previous, [...draftKeys(previous), ""]));
+                      }}
+                      type="button"
+                    >
+                      <Plus />{t("再加一个 Key")}
+                    </button>
+                  </div>
                 )}
               </div>
               {savedKeys.length ? (
@@ -550,7 +579,7 @@ export function ProviderFormDialog({
             </section>
           ) : null}
           {subscriptionEditing ? (
-            <SubscriptionPolicyFields disabled={busy !== null} onChange={(subscriptionPolicy) => update({ subscriptionPolicy })} quota={form.mode === "edit" ? form.entry.quota : null} value={draft.subscriptionPolicy} />
+            <SubscriptionPolicyFields disabled={busy !== null} onChange={(subscriptionPolicy) => update({ subscriptionPolicy })} onRefreshQuota={onRefreshQuota} quota={form.mode === "edit" ? form.entry.quota : null} value={draft.subscriptionPolicy} />
           ) : null}
         </div>
 

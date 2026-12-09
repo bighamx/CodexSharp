@@ -8,7 +8,7 @@
     {
       "name": "01-i18n-en.generated.js",
       "description": "注入页英文词典与模式表（由 assemble-inject-i18n.mjs 生成）",
-      "lines": 2984
+      "lines": 2985
     },
     {
       "name": "01-registry.js",
@@ -73,7 +73,7 @@
     {
       "name": "42-provider-editing.generated.js",
       "description": "生成文件：与管理器共用的供应商编辑纯函数（relay-profile-editing.ts，scripts/assemble-provider-editing.mjs 打包）",
-      "lines": 3772
+      "lines": 3813
     },
     {
       "name": "43-provider-page.js",
@@ -123,7 +123,7 @@
     {
       "name": "70-model-catalog.js",
       "description": "全局状态、模型目录、模型白名单与解锁",
-      "lines": 2046
+      "lines": 2099
     },
     {
       "name": "71-model-picker-groups.js",
