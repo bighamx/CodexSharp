@@ -898,6 +898,8 @@ jobs:
           # 带预发布后缀（如 v2.10.0-beta.1 / v2.10.0-rc.1）的 tag 发布为 Pre-release，
           # 绝不抢占稳定通道的 Latest，供开启「预发布通道」的用户尝鲜（#3461）。
           version_core="${TAG#[vV]}"
+          # 本 fork 的同版本重发后缀 -sharp.N 不算预发布；真正的预发布形如 2.10.0-beta.1。
+          version_core=$(printf '%s' "$version_core" | sed -E 's/-sharp\.[0-9]+$//')
           if [[ "$version_core" == *-* ]]; then
             echo "::notice::$TAG 为预发布版本，以 Pre-release 发布（不更新稳定版 Latest）"
             gh release edit "$TAG" --draft=false --prerelease --latest=false --verify-tag --repo "$REPO"
