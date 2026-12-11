@@ -101,10 +101,11 @@ fn entry_points_at_this_program_state_dir_and_agent() {
 #[test]
 fn launch_arguments_are_validated() {
     let args = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
-    // 用平台自带的绝对路径：Windows 上 "/tmp/state" 不是绝对路径。
-    let state = std::env::temp_dir().join("codex-plus-image-state");
-    let state_text = state.to_str().unwrap();
-    let parsed = image_mcp::parse_args(&args(&["--agent", "grok", "--state-dir", state_text])).unwrap();
+    // 必须是真正的绝对路径：Windows 上 `/tmp/state` 没有盘符，`Path::is_absolute()` 为假。
+    let state = std::env::temp_dir().join("cpx-state");
+    let state_text = state.to_string_lossy().into_owned();
+    let argv = args(&["--agent", "grok", "--state-dir", state_text.as_str()]);
+    let parsed = image_mcp::parse_args(&argv).unwrap();
     assert_eq!(parsed.agent, ToolId::Grok);
     assert_eq!(parsed.state_dir, state);
     assert_eq!(image_mcp::parse_args(&[]).unwrap().agent, ToolId::Claude);
@@ -342,4 +343,30 @@ async fn protocol_basics() {
     assert!(server.handle_request(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).await.is_none());
     let missing = server.handle_request(json!({ "jsonrpc": "2.0", "id": 1, "method": "nope" })).await.unwrap();
     assert_eq!(missing.pointer("/error/code").and_then(Value::as_i64), Some(-32601));
+}
+
+#[test]
+fn aspect_ratio_and_configured_output_dir_work() {
+    let args = codex_plus_core::image_mcp::parse_generate_args(&json!({
+        "prompt": "mountains at dusk",
+        "size": "2K",
+        "aspect_ratio": "16:9",
+    }))
+    .unwrap();
+    let body = codex_plus_core::image_mcp::request_body(&args);
+    assert_eq!(body["size"], "2K");
+    assert_eq!(body["aspect_ratio"], "16:9");
+
+    assert!(codex_plus_core::image_mcp::parse_generate_args(&json!({ "prompt": "x", "aspect_ratio": "bad ratio" })).is_err());
+
+    let mut gateway = GatewaySettings::default();
+    assert_eq!(
+        codex_plus_core::image_mcp::configured_output_dir(&gateway),
+        codex_plus_core::image_mcp::default_output_dir()
+    );
+    gateway.image_config.output_dir = "/tmp/custom-codex-images".into();
+    assert_eq!(
+        codex_plus_core::image_mcp::configured_output_dir(&gateway),
+        std::path::PathBuf::from("/tmp/custom-codex-images")
+    );
 }

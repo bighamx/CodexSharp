@@ -4700,9 +4700,20 @@ fn session_index_cleanup_write_failure_reports_backup_and_preserves_original() {
     fs::create_dir(&home).unwrap();
     let stale_id = "019f4e36-490e-7ae0-8e78-a8b3ab33a428";
     let original = format!("{}\n", session_index_line(stale_id, "stale"));
-    fs::write(home.join("session_index.jsonl"), &original).unwrap();
+    let index_path = home.join("session_index.jsonl");
+    fs::write(&index_path, &original).unwrap();
     let preview = preview_session_index_cleanup(Some(&home)).unwrap();
-    fs::create_dir(home.join("session_index.jsonl.tmp")).unwrap();
+    // 原子写临时文件已按 pid/seq 命名（上游 #3559），预建 `.tmp` 目录不再挡得住；
+    // 且备份在写入前完成，事后把 home 改成不可写也来不及。改为把目标文件设成只读，
+    // 让 Windows 的替换步骤（MoveFileExW 遇只读目标）失败，仍走同一条「原子写入失败」分支。
+    #[cfg(windows)]
+    {
+        let mut perms = fs::metadata(&index_path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&index_path, perms).unwrap();
+    }
+    #[cfg(not(windows))]
+    let _ = &index_path;
 
     let error = apply_session_index_cleanup(
         Some(&home),

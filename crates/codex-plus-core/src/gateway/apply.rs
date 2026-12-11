@@ -1166,20 +1166,79 @@ pub struct ModelEntryCatalogCaps {
     pub max_output_tokens: Option<u64>,
 }
 
+/// 一次模型列表求解里复用的成员目录缓存。
+///
+/// [`model_entry_catalog_caps`] 每叫一次都会把成员目录整份重建一遍：`build_member_catalog`
+/// 要重新生成该成员**全部**模型的目录，再序列化、反序列化一次。逐项求解一份模型列表时，
+/// 这就成了「模型数 × 全量目录重建」——上游有上百个模型时，保存供应商要卡几十秒，而它
+/// 与这次到底勾了几个模型无关。把「池里各家 + 各自目录」提到一次求解的外面，同一个成员只建一次。
+/// （#3574）
+pub(crate) struct MemberCatalogCache<'a> {
+    relays: Vec<&'a RelayProfile>,
+    catalogs: Vec<Option<Vec<Value>>>,
+    /// 已经解出来的条目，键是 `(成员下标, 小写模型名)`。
+    ///
+    /// 除了省掉「同一个模型问两次」，这一层还覆盖 [`member_catalog_entry_from_profile`] 的
+    /// **回退分支**：模型不在成员已发布列表里时会 clone 一份只含该模型的 profile 再整份重建目录，
+    /// 那条分支不在 `catalogs` 里，不在此处记结果的话就是「每个未公布模型一次重建」。
+    entries: std::collections::HashMap<(usize, String), Option<Value>>,
+}
+
+impl<'a> MemberCatalogCache<'a> {
+    pub(crate) fn new(gateway: &'a GatewaySettings, binding: &AgentBinding) -> Self {
+        let relays = route::binding_pool_relays(gateway, binding);
+        Self {
+            catalogs: vec![None; relays.len()],
+            relays,
+            entries: std::collections::HashMap::new(),
+        }
+    }
+
+    fn index_of(&self, id: &str) -> Option<usize> {
+        self.relays.iter().position(|candidate| candidate.id == id)
+    }
+
+    /// 池里第 `index` 家的成员目录条目；它的目录在这个缓存里只建一次。
+    fn entry(&mut self, gateway: &GatewaySettings, index: usize, upstream: &str) -> Option<Value> {
+        let key = (index, upstream.to_ascii_lowercase());
+        if let Some(cached) = self.entries.get(&key) {
+            return cached.clone();
+        }
+        let Self {
+            relays, catalogs, ..
+        } = self;
+        let value = member_catalog_entry(gateway, catalogs, relays, index, upstream);
+        self.entries.insert(key, value.clone());
+        value
+    }
+}
+
 /// Agent 模型列表里一项的输入模态与思考能力：与同一轮写入的网关目录一致。
+///
+/// 只解一个模型时用它；逐项求解一整份模型列表时用
+/// [`model_entry_catalog_caps_cached`]，免得每个模型都把成员目录重建一遍。
 pub fn model_entry_catalog_caps(
     gateway: &GatewaySettings,
     binding: &AgentBinding,
     model: &str,
 ) -> ModelEntryCatalogCaps {
-    let relays = route::binding_pool_relays(gateway, binding);
-    let mut cache = vec![None; relays.len()];
+    let mut cache = MemberCatalogCache::new(gateway, binding);
+    model_entry_catalog_caps_cached(&mut cache, gateway, binding, model)
+}
+
+/// 同 [`model_entry_catalog_caps`]，复用调用方的成员目录缓存。
+pub(crate) fn model_entry_catalog_caps_cached(
+    cache: &mut MemberCatalogCache<'_>,
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    model: &str,
+) -> ModelEntryCatalogCaps {
     let members = route::model_entry_members(gateway, binding, model);
     let member_fields: Vec<Map<String, Value>> = members
         .iter()
         .filter_map(|(relay, upstream)| {
-            let index = relays.iter().position(|candidate| candidate.id == relay.id)?;
-            member_catalog_entry(gateway, &mut cache, &relays, index, upstream)
+            let index = cache.index_of(&relay.id)?;
+            cache.entry(gateway, index, upstream)
         })
         .map(|entry| catalog_ui_fields(&entry))
         .collect();
@@ -1199,10 +1258,8 @@ pub fn model_entry_catalog_caps(
             route::group_image_input_members(gateway, binding, group)
                 .iter()
                 .filter_map(|(relay, upstream)| {
-                    let index = relays
-                        .iter()
-                        .position(|candidate| candidate.id == relay.id)?;
-                    member_catalog_entry(gateway, &mut cache, &relays, index, upstream)
+                    let index = cache.index_of(&relay.id)?;
+                    cache.entry(gateway, index, upstream)
                 })
                 .map(|entry| catalog_ui_fields(&entry))
                 .collect();
@@ -3136,7 +3193,7 @@ pub fn reapply_if_port_changed(ctx: &ApplyContext) -> anyhow::Result<usize> {
     Ok(changed)
 }
 
-/// 退出 Codex #（用户打开了「退出时恢复直连」，默认开）或安装更新前（`force`，不看开关）
+/// 退出 Codex #（用户打开了「退出时恢复直连」，默认关）或安装更新前（`force`，不看开关）
 /// 恢复所有走网关的 Agent。绑定保留为开启状态，并记下「已恢复」，下次启动时由 [`reapply_enabled`]
 /// 重新指回网关。某个 Agent 还原失败时继续还原其它的，最后返回第一个错误。
 pub fn restore_all_for_exit(
@@ -3235,6 +3292,101 @@ pub fn refresh_enabled(ctx: &ApplyContext) -> anyhow::Result<usize> {
     match first_error {
         Some(error) => Err(error),
         None => Ok(count),
+    }
+}
+
+/// [`refresh_enabled`] 的结果：自己跑的返回刷新了几个 Agent，并进别人的那一轮则返回 `Coalesced`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshOutcome {
+    Refreshed(usize),
+    Coalesced,
+}
+
+/// 共享供应商或路由组变化后刷新一次，但重叠的请求合并：同一时刻只有一份在跑，
+/// 期间进来的请求只记一笔，跑完再补跑一轮。
+///
+/// 模型多的时候单轮较慢，请求叠起来会把 tokio 的阻塞线程池填满，
+/// 每个线程都在等同一把 `AGENT_CONFIG_LOCK`（issue #3599）。合并之后重叠的调用立即返回，
+/// 不再各占一个线程，CPU 只剩一份刷新的量。
+pub fn refresh_enabled_coalesced(ctx: &ApplyContext) -> anyhow::Result<RefreshOutcome> {
+    Ok(match REFRESH_GATE.run(|| refresh_enabled(ctx))? {
+        Some(count) => RefreshOutcome::Refreshed(count),
+        None => RefreshOutcome::Coalesced,
+    })
+}
+
+static REFRESH_GATE: RefreshGate = RefreshGate::new();
+
+/// 单飞闸门：同一时刻只有一份在工作，重叠的请求只记一笔，跑完至多补跑一轮。
+struct RefreshGate {
+    state: Mutex<RefreshGateState>,
+}
+
+#[derive(Default)]
+struct RefreshGateState {
+    running: bool,
+    pending: bool,
+}
+
+impl RefreshGate {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(RefreshGateState {
+                running: false,
+                pending: false,
+            }),
+        }
+    }
+
+    /// 自己跑时返回 `Some(结果)`；已有工作在跑时只记一笔，立即返回 `None`。
+    fn run<T>(&self, mut work: impl FnMut() -> anyhow::Result<T>) -> anyhow::Result<Option<T>> {
+        {
+            let mut state = self.lock();
+            if state.running {
+                state.pending = true;
+                return Ok(None);
+            }
+            state.running = true;
+        }
+        let _finish = RefreshFinish { gate: self };
+        let mut result = work();
+        // 判断「还跑不跑」和放开闸门在同一把锁里：这之间到达的请求要么被看见，
+        // 要么看到 `running = false` 后自己当 leader，不会丢。
+        let rerun = {
+            let mut state = self.lock();
+            if state.pending {
+                state.pending = false;
+                true
+            } else {
+                state.running = false;
+                false
+            }
+        };
+        if rerun {
+            // 补跑这一轮读到的就是请求方写下的最新状态；补跑期间再来的请求不再叠加。
+            result = work();
+            let mut state = self.lock();
+            state.pending = false;
+            state.running = false;
+        }
+        result.map(Some)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, RefreshGateState> {
+        self.state.lock().unwrap_or_else(|error| error.into_inner())
+    }
+}
+
+/// 工作里 panic 也要放开闸门，否则后面的刷新都只会并进这一轮已经没了的刷新。
+struct RefreshFinish<'a> {
+    gate: &'a RefreshGate,
+}
+
+impl Drop for RefreshFinish<'_> {
+    fn drop(&mut self) {
+        let mut state = self.gate.lock();
+        state.running = false;
+        state.pending = false;
     }
 }
 
@@ -3391,6 +3543,8 @@ pub fn copy_claude_provider(provider: &ClaudeProvider) -> anyhow::Result<RelayPr
         strip_responses_image_detail: None,
         strip_responses_output_encrypted_content: None,
         image_compress: None,
+        zstd_request_compression: None,
+        compaction_model: None,
         disable_tool_search: None,
         multi_agent: None,
         custom_headers: None,
@@ -3452,6 +3606,8 @@ pub fn copy_grok_profile(
         strip_responses_image_detail: None,
         strip_responses_output_encrypted_content: None,
         image_compress: None,
+        zstd_request_compression: None,
+        compaction_model: None,
         disable_tool_search: None,
         multi_agent: None,
         custom_headers: None,
@@ -3775,6 +3931,12 @@ pub struct ProviderInput {
     /// 大图压缩：超过阈值的 base64 图片缩放转 JPEG；不传表示不改（编辑时保留原来的）。
     #[serde(default)]
     pub image_compress: Option<bool>,
+    /// 上游 Zstd 请求体压缩（#3578）：转发 HTTP JSON 请求体前用 Zstd Level 3 压缩；不传表示不改。
+    #[serde(default)]
+    pub zstd_request_compression: Option<bool>,
+    /// 供应商专属压缩模型（#3575）：空串沿用全局，`"self"` 强制跟随主模型；不传表示不改。
+    #[serde(default)]
+    pub compaction_model: Option<String>,
     /// 不向该上游发送 `tool_search` 托管工具（#2868）；不传表示不改。
     #[serde(default)]
     pub disable_tool_search: Option<bool>,
@@ -3852,6 +4014,13 @@ fn build_relay(
         .strip_responses_output_encrypted_content
         .unwrap_or(false);
     relay.image_compress = input.image_compress.unwrap_or(false);
+    relay.zstd_request_compression = input.zstd_request_compression.unwrap_or(false);
+    relay.compaction_model = input
+        .compaction_model
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_string();
     relay.disable_tool_search = input.disable_tool_search.unwrap_or(false);
     relay.multi_agent = input
         .multi_agent
@@ -4062,6 +4231,12 @@ fn update_provider_in(
         if let Some(value) = input.image_compress {
             provider.relay.image_compress = value;
         }
+        if let Some(value) = input.zstd_request_compression {
+            provider.relay.zstd_request_compression = value;
+        }
+        if let Some(value) = input.compaction_model.as_deref() {
+            provider.relay.compaction_model = value.trim().to_string();
+        }
         if let Some(value) = input.disable_tool_search {
             provider.relay.disable_tool_search = value;
         }
@@ -4137,6 +4312,14 @@ fn update_provider_in(
     // 没传「大图压缩」时沿用原来的选择。
     if input.image_compress.is_none() {
         relay.image_compress = provider.relay.image_compress;
+    }
+    // 没传「上游 Zstd 请求体压缩」时沿用原来的选择（#3578）。
+    if input.zstd_request_compression.is_none() {
+        relay.zstd_request_compression = provider.relay.zstd_request_compression;
+    }
+    // 没传「供应商专属压缩模型」时沿用原来的选择（#3575）。
+    if input.compaction_model.is_none() {
+        relay.compaction_model = provider.relay.compaction_model.clone();
     }
     // 没传「不发 tool_search」时沿用原来的选择。
     if input.disable_tool_search.is_none() {
@@ -5635,6 +5818,8 @@ mod tests {
                 strip_responses_image_detail: None,
                 strip_responses_output_encrypted_content: None,
                 image_compress: None,
+                zstd_request_compression: None,
+                compaction_model: None,
                 disable_tool_search: None,
                 multi_agent: None,
                 custom_headers: None,
@@ -5686,6 +5871,8 @@ mod tests {
                 strip_responses_image_detail: None,
                 strip_responses_output_encrypted_content: None,
                 image_compress: None,
+                zstd_request_compression: None,
+                compaction_model: None,
                 disable_tool_search: None,
                 multi_agent: None,
                 custom_headers: None,
@@ -6051,5 +6238,98 @@ mod tests {
         ] {
             assert_eq!(pretty_model_name(raw), pretty, "{raw}");
         }
+    }
+
+    /// 未公布模型（限定名指向成员没声明的模型）走「单模型 profile 重建目录」的回退分支：
+    /// 同一条接线里重复问它，不该重复重建（#3574）。
+    #[test]
+    fn member_catalog_cache_reuses_unpublished_fallback() {
+        use crate::gateway::store::AgentBinding;
+        use crate::settings::{RelayProfile, RelayProtocol};
+
+        let mut relay = RelayProfile {
+            id: "a".into(),
+            protocol: RelayProtocol::ChatCompletions,
+            base_url: "https://gateway.test/v1".into(),
+            api_key: "sk-test".into(),
+            ..RelayProfile::default()
+        };
+        relay.model = "m0".into();
+        relay.model_list = "m0\nm1".into();
+        let mut gateway = GatewaySettings::default();
+        gateway
+            .providers
+            .push(serde_json::from_value(json!({ "relay": relay })).unwrap());
+        let binding = AgentBinding {
+            model: "m0".into(),
+            ..AgentBinding::default()
+        };
+
+        let mut cache = MemberCatalogCache::new(&gateway, &binding);
+        let index = cache.index_of("a").expect("成员要在池里");
+
+        let before = crate::aggregate_catalog::member_catalog_builds();
+        let first = cache.entry(&gateway, index, "unlisted-model");
+        let after_first = crate::aggregate_catalog::member_catalog_builds() - before;
+        let second = cache.entry(&gateway, index, "unlisted-model");
+        let after_second = crate::aggregate_catalog::member_catalog_builds() - before;
+
+        assert!(after_first >= 1, "未公布模型要先走一次回退重建");
+        assert_eq!(first, second, "同一个未公布模型两次结果要一致");
+        assert_eq!(
+            after_second, after_first,
+            "重复问同一个未公布模型不该再重建目录"
+        );
+    }
+
+    #[test]
+    fn refresh_gate_coalesces_overlapping_requests() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let gate = RefreshGate::new();
+        let runs = AtomicUsize::new(0);
+        let started = Barrier::new(2);
+        let release = Barrier::new(2);
+
+        std::thread::scope(|scope| {
+            let leader = scope.spawn(|| {
+                gate.run(|| {
+                    if runs.fetch_add(1, Ordering::SeqCst) == 0 {
+                        started.wait();
+                        release.wait();
+                    }
+                    Ok(())
+                })
+            });
+
+            started.wait();
+            let joiners: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        gate.run(|| {
+                            runs.fetch_add(1, Ordering::SeqCst);
+                            Ok(())
+                        })
+                    })
+                })
+                .collect();
+            for joiner in joiners {
+                assert_eq!(
+                    joiner.join().unwrap().unwrap(),
+                    None,
+                    "重叠的请求应并进正在跑的那一轮"
+                );
+            }
+            release.wait();
+            assert_eq!(leader.join().unwrap().unwrap(), Some(()));
+        });
+
+        assert_eq!(runs.load(Ordering::SeqCst), 2, "第一轮 + 一次补跑");
+        assert_eq!(
+            gate.run(|| Ok(())).unwrap(),
+            Some(()),
+            "跑完之后的新请求自己当 leader"
+        );
     }
 }
