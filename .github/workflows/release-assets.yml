@@ -907,7 +907,8 @@ jobs:
             # 只有版本最新时才标 Latest：补发的旧版本不能抢走 Latest，
             # 否则「检查更新」读 releases/latest/download/latest.json 会回退到旧版。
             published=$(gh release list --repo "$REPO" --exclude-drafts --exclude-pre-releases --limit 100 --json tagName -q '.[].tagName')
-            newest=$(printf '%s\n' "$TAG" $published | sed 's/^[vV]//' | sort -V | tail -n 1)
+            # 比较前把本 fork 的重发后缀一并剥掉，否则 2.9.11-sharp.2 ≠ 2.9.11 会误判「已有更新版本」。
+            newest=$(printf '%s\n' "$TAG" $published | sed -E 's/^[vV]//; s/-sharp\.[0-9]+$//' | sort -V | tail -n 1)
             if [ "$newest" = "$version_core" ]; then
               latest=true
             else
