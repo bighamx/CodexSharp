@@ -12,7 +12,7 @@ pub mod macos;
 
 pub const DEFAULT_REPOSITORY: &str = "bighamx/CodexSharp";
 pub const DEFAULT_LATEST_JSON_URL: &str =
-    "https://github.com/BigPizzaV3/CodexPlusPlus/releases/latest/download/latest.json";
+    "https://github.com/bighamx/CodexSharp/releases/latest/download/latest.json";
 pub const DEFAULT_RELEASES_API_URL: &str =
     "https://api.github.com/repos/BigPizzaV3/CodexPlusPlus/releases?per_page=15";
 const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";

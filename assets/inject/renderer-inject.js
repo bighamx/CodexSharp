@@ -6299,6 +6299,15 @@
       .codex-plus-settings .codex-plus-width-input,
       .codex-plus-settings .codex-plus-service-input { height: 28px; padding: 0 10px; }
       .codex-plus-settings .codex-plus-width-input { width: 60px; min-width: 48px; }
+      .codex-plus-settings .codex-plus-width-input[name="usageHistoryStorageMiB"] {
+        width: 96px;
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+        appearance: textfield;
+      }
+      .codex-plus-settings .codex-plus-width-input[name="usageHistoryStorageMiB"]::-webkit-inner-spin-button { appearance: none; }
+      .codex-plus-settings .codex-plus-usage-unit { width: 52px; padding-inline: 6px; }
+      .codex-plus-settings .codex-plus-usage-unit:disabled { opacity: .55; cursor: default; }
       .codex-plus-settings .codex-plus-daily-project-controls .codex-plus-daily-project-path { width: 220px; min-width: 140px; text-align: left; }
       .codex-plus-settings .codex-plus-action-button,
       .codex-plus-settings .codex-plus-issue-button { white-space: normal; overflow-wrap: anywhere; }
@@ -7280,15 +7289,21 @@
         transition: background-color .14s ease, border-color .14s ease, color .14s ease;
       }
       .codex-plus-extension-card:not(.codex-plus-dsh-plugin) .codex-plus-extension-card-actions .codex-plus-install-pill {
+        flex: 0 1 auto;
         width: auto;
         min-width: 0;
         height: 24px;
         padding: 0 9px;
         gap: 4px;
-        font-size: 11.5px;
+        font-family: inherit;
+        font-size: 12px;
         font-weight: 550;
-        line-height: 1;
+        line-height: 16px;
         white-space: nowrap;
+      }
+      .codex-plus-extension-card:not(.codex-plus-dsh-plugin) .codex-plus-extension-card-actions .codex-plus-install-pill > span {
+        overflow: hidden;
+        text-overflow: ellipsis;
       }
       .codex-plus-extension-card:not(.codex-plus-dsh-plugin) .codex-plus-extension-card-actions .codex-plus-install-pill svg {
         width: 13px;
@@ -7569,7 +7584,7 @@
     // 引用 prelude 常量会直接 ReferenceError。与 00-prelude.js 里
     // capacityAutoRetryDefaultMaxAttempts / capacityAutoRetryDefaultIntervalSeconds 的一致性
     // 由 capacity-auto-retry.test.ts 的防漂移用例守住。
-    return { sideChatSave: false, pluginMarketplaceUnlock: true, modelWhitelistUnlock: true, sessionDelete: true, sessionDeleteSkipConfirm: false, markdownExport: true, pasteFix: false, promptArgs: true, offlineAutoReview: false, statsigOverrides: false, reportedUsageCompaction: false, threadIdBadge: false, conversationView: false, conversationViewMaxWidth: conversationViewDefaultWidth, threadScrollRestore: true, historyTurnRecovery: false, nativeMenuPlacement: true, nativeFastUnlock: false, petRealMouseLook: false, activityOverlayRight: false, stepwise: false, answerOutline: false, turnRewind: false, capacityAutoRetry: false, capacityAutoRetryMaxAttempts: 15, capacityAutoRetryIntervalSeconds: 0, dreamSkinEnabled: false, dreamSkinPaused: false, dreamSkinThemeConfig: window.__CODEX_PLUS_DREAM_SKIN_THEME__ || {}, dreamSkinImagePath: "" };
+    return { sideChatSave: false, pluginMarketplaceUnlock: true, modelWhitelistUnlock: true, sessionDelete: true, sessionDeleteSkipConfirm: false, markdownExport: true, pasteFix: false, promptArgs: true, slashSkillsBar: true, offlineAutoReview: false, statsigOverrides: false, reportedUsageCompaction: false, threadIdBadge: false, conversationView: false, conversationViewMaxWidth: conversationViewDefaultWidth, threadScrollRestore: true, historyTurnRecovery: false, nativeMenuPlacement: true, nativeFastUnlock: false, petRealMouseLook: false, activityOverlayRight: false, stepwise: false, answerOutline: false, turnRewind: false, capacityAutoRetry: false, capacityAutoRetryMaxAttempts: 15, capacityAutoRetryIntervalSeconds: 0, dreamSkinEnabled: false, dreamSkinPaused: false, dreamSkinThemeConfig: window.__CODEX_PLUS_DREAM_SKIN_THEME__ || {}, dreamSkinImagePath: "" };
   }
 
   const codexPlusBackendSettingMap = {
@@ -7593,6 +7608,7 @@
     turnRewind: "codexAppTurnRewind",
     pasteFix: "codexAppPasteFix",
     promptArgs: "codexAppPromptArgs",
+    slashSkillsBar: "codexAppSlashSkillsBar",
     offlineAutoReview: "codexAppOfflineAutoReview",
     statsigOverrides: "codexAppStatsigOverrides",
     reportedUsageCompaction: "codexAppReportedUsageCompaction",
@@ -7654,6 +7670,7 @@
         sideChatSave: false,
         pasteFix: false,
         promptArgs: false,
+        slashSkillsBar: false,
         offlineAutoReview: false,
         statsigOverrides: false,
         reportedUsageCompaction: false,
@@ -11869,6 +11886,16 @@
    * 值没变就不写属性，避免无谓的 DOM 变更触发扫描。
    */
   function syncCodexPlusBackendToggleButtons() {
+    document.querySelectorAll("[data-codex-plus-usage-policy]").forEach((input) => {
+      const saving = input.dataset.saving === "true";
+      const disabled = codexPlusBackendSettings.usageHistoryEnabled !== true || saving;
+      if (input.disabled !== disabled) input.disabled = disabled;
+      const unit = input.parentElement.querySelector("[data-codex-plus-usage-unit]");
+      if (unit && unit.disabled !== disabled) unit.disabled = disabled;
+      const stored = codexPlusBackendSettings[input.name];
+      const value = stored == null ? input.defaultValue : usagePolicyDisplay(stored, Number(input.dataset.usageScale));
+      if (!saving && document.activeElement !== input && input.value !== value) input.value = value;
+    });
     document.querySelectorAll(".codex-plus-toggle[data-codex-backend-setting]").forEach((button) => {
       const key = button.getAttribute("data-codex-backend-setting");
       const enabled = String(!!codexPlusBackendSettings[key]);
@@ -13973,6 +14000,9 @@
   // 没有设置项的内置拓展（清单顶层 builtins）经 /user-scripts/set-script-enabled 启停。
   // 这里不写任何一份设置文案：拿不到清单时只显示原因与重试，绝不退回写死的副本。
   let codexPlusSettingsCatalog = null;
+  const usageCapacityMinMiB = 64;
+  const usageCapacityMaxMiB = 65536;
+  let usageCapacityScale = null;
   // idle / loading / failed / ok。idle 与 loading 渲染相同的“正在读取”。
   let codexPlusSettingsCatalogStatus = { status: "idle", message: "" };
   let codexPlusSettingsCatalogRequest = null;
@@ -14390,20 +14420,20 @@
 
   async function loadCodexPlusUsageStorage(details) {
     const size = details.querySelector("[data-usage-storage-bytes]");
-    const index = details.querySelector("[data-usage-index-bytes]");
     const path = details.querySelector("[data-usage-storage-directory]");
     details.dataset.loading = "true";
     try {
       const result = await postJson("/settings/usage-history-storage", {});
-      if (result.status !== "ok" || !Number.isSafeInteger(result.bytes) || !Number.isSafeInteger(result.indexBytes)
-        || result.indexBytes < 0 || result.bytes < result.indexBytes || typeof result.directory !== "string") {
+      if (result.status !== "ok" || !Number.isSafeInteger(result.bytes)
+        || result.bytes < 0 || typeof result.directory !== "string") {
         throw new Error(result.message || _codexPlusSettingsL("未取得用量库存储信息", "Failed to fetch usage DB storage info"));
       }
-      const formatBytes = (bytes) => bytes < 1024 ** 2
-        ? `${bytes.toLocaleString()} B`
-        : `${(bytes / 1024 ** 2).toLocaleString(undefined, { maximumFractionDigits: 2 })} MiB`;
+      const formatBytes = (bytes) => {
+        const scale = bytes >= 1024 ** 3 ? 1024 ** 3 : bytes >= 1024 ** 2 ? 1024 ** 2 : 1;
+        const unit = scale === 1 ? "B" : scale === 1024 ** 2 ? "MiB" : "GiB";
+        return `${(bytes / scale).toLocaleString(undefined, { maximumFractionDigits: 2 })} ${unit}`;
+      };
       size.textContent = formatBytes(result.bytes);
-      index.textContent = _codexPlusSettingsL(`（索引 ${formatBytes(result.indexBytes)}）`, ` (index: ${formatBytes(result.indexBytes)})`);
       const shortDir = result.directory
         .replace(/^\/Users\/[^/]+(?=\/|$)/, "~")
         .replace(/^\/home\/[^/]+(?=\/|$)/, "~")
@@ -14412,21 +14442,26 @@
       path.title = result.directory;
     } catch (error) {
       size.textContent = _codexPlusSettingsL("读取失败", "Failed to load");
-      index.textContent = "";
       path.textContent = error.message;
     } finally {
       delete details.dataset.loading;
     }
   }
 
+  function usagePolicyDisplay(value, scale) {
+    // 四位小数足以无损往返整数 MiB，避免单位切换改写设置。
+    return scale === 1 ? String(value) : String(Number((value / scale).toFixed(4)));
+  }
+
   function renderCodexPlusSettingsCatalogRow(item, options = {}) {
     const title = escapeHtml(_codexPlusSettingsL(item.title, item.titleEn || ""));
+    const catalogInputs = Array.isArray(item.codexInputs) ? item.codexInputs : [];
     let control = "";
     if (item.control === "bool") {
       const localKey = codexPlusLocalSettingKey(item.key);
       const binding = localKey ? `data-codex-plus-setting="${escapeHtml(localKey)}"` : `data-codex-backend-setting="${escapeHtml(item.key)}"`;
       const toggle = `<button type="button" class="codex-plus-toggle" ${binding} role="switch" aria-checked="false" aria-label="${title}"><span></span></button>`;
-      const inputs = (Array.isArray(item.codexInputs) ? item.codexInputs : []).map(renderCodexPlusSettingsCatalogInput).join("");
+      const inputs = catalogInputs.map(renderCodexPlusSettingsCatalogInput).join("");
       control = inputs ? `<div class="codex-plus-width-control">${inputs}${toggle}</div>` : toggle;
     }
     // 不认识的控件类型宁可不显示，也不显示一个点了不生效的行。
@@ -14440,10 +14475,29 @@
     const storage = item.key === "usageHistoryEnabled" ? `
                 <div class="codex-plus-row" data-codex-plus-usage-storage>
                   <div role="status">
-                    <div class="codex-plus-row-title">${escapeHtml(_codexPlusSettingsL("用量库占用", "Usage DB size"))} <span data-usage-storage-bytes>${escapeHtml(_codexPlusSettingsL("正在读取", "Loading"))}</span><span data-usage-index-bytes></span></div>
+                    <div class="codex-plus-row-title">${escapeHtml(_codexPlusSettingsL("用量库占用", "Usage DB size"))} <span data-usage-storage-bytes>${escapeHtml(_codexPlusSettingsL("正在读取", "Loading"))}</span></div>
                     <div class="codex-plus-row-description">${escapeHtml(_codexPlusSettingsL("保存目录", "Save directory"))} <span data-usage-storage-directory></span></div>
                   </div>
-                </div>` : "";
+                </div>${catalogInputs.map(({ id, label, labelEn, hint, hintEn }) => {
+      const capacity = id === "usageHistoryStorageMiB";
+      const value = codexPlusBackendSettings[id] ?? (capacity ? 4096 : 60);
+      const scale = capacity ? usageCapacityScale ?? (value >= 1024 ? 1024 : 1) : 1;
+      const disabled = codexPlusBackendSettings.usageHistoryEnabled !== true ? " disabled" : "";
+      const unitLabel = escapeHtml(_codexPlusSettingsL("切换容量单位（MiB / GiB）", "Switch capacity unit (MiB / GiB)"));
+      return `
+                <div class="codex-plus-row">
+                  <div>
+                    <label class="codex-plus-row-title" for="codex-plus-${id}">${escapeHtml(_codexPlusSettingsL(label, labelEn))}</label>
+                    <div class="codex-plus-row-description" id="codex-plus-${id}-help">${escapeHtml(_codexPlusSettingsL(hint, hintEn))}</div>
+                  </div>
+                  <div class="codex-plus-inline-number">
+                    <input id="codex-plus-${id}" name="${id}" class="codex-plus-width-input" data-codex-plus-usage-policy data-usage-scale="${scale}" type="number" inputmode="${scale === 1 ? "numeric" : "decimal"}" required min="${capacity ? usageCapacityMinMiB / scale : 1}" max="${capacity ? usageCapacityMaxMiB / scale : 365}" step="${scale === 1 ? "1" : "any"}" value="${usagePolicyDisplay(value, scale)}" aria-describedby="codex-plus-${id}-help"${disabled}>
+                    ${capacity
+                      ? `<button type="button" class="codex-plus-action-button codex-plus-usage-unit" data-codex-plus-usage-unit title="${unitLabel}" aria-label="${unitLabel}"${disabled}>${scale === 1 ? "MiB" : "GiB"}</button>`
+                      : `<span class="codex-plus-inline-number-unit">${_codexPlusSettingsL("天", "d")}</span>`}
+                  </div>
+                </div>`;
+    }).join("")}` : "";
     return `
                 <div class="codex-plus-row" data-codex-plus-setting-row="${escapeHtml(item.key)}"${builtin}${param}>
                   <div><div class="codex-plus-row-title">${renderCodexPlusSettingsCatalogTitle(item, rawDescription)}</div><div class="codex-plus-row-description"${descriptionData}>${description}</div>${item.key === "codexAppNativeFastUnlock" ? '<div class="codex-plus-row-description" data-codex-plus-native-fast-status="true" role="status" hidden></div>' : ""}</div>
@@ -14706,6 +14760,33 @@
     }, true);
     overlay.addEventListener("change", (event) => {
       const target = event.target instanceof Element ? event.target : event.target?.parentElement;
+      const policy = target?.closest("[data-codex-plus-usage-policy]");
+      if (policy) {
+        if (policy.disabled) return;
+        const key = policy.name;
+        const scale = Number(policy.dataset.usageScale);
+        const previous = codexPlusBackendSettings[key] ?? Math.round(Number(policy.defaultValue) * scale);
+        if (!policy.reportValidity()) {
+          policy.value = usagePolicyDisplay(previous, scale);
+          return;
+        }
+        const value = Math.round(policy.valueAsNumber * scale);
+        if (previous === value) return;
+        policy.dataset.saving = "true";
+        syncCodexPlusBackendToggleButtons();
+        void postJson("/settings/set", { [key]: value }).then((saved) => {
+          if (saved[key] !== value) throw new Error(saved.message || _codexPlusSettingsL("设置未保存", "Setting was not saved"));
+          codexPlusBackendSettings = { ...codexPlusBackendSettings, [key]: value };
+          emitCodexPlusSettingsChanged(key, value, true);
+        }).catch((error) => {
+          policy.value = usagePolicyDisplay(previous, scale);
+          showToast(_codexPlusSettingsL(`保存用量设置失败：${error.message}`, `Could not save usage setting: ${error.message}`), { type: "error" });
+        }).finally(() => {
+          delete policy.dataset.saving;
+          syncCodexPlusBackendToggleButtons();
+        });
+        return;
+      }
       if (typeof handleCodexPlusExtensionConfigChange === "function" && handleCodexPlusExtensionConfigChange(target)) return;
       if (typeof handleCodexPlusServiceSettingsChange === "function" && handleCodexPlusServiceSettingsChange(target)) return;
       const widthInput = target?.closest("[data-codex-plus-conversation-view-width]");
@@ -14727,6 +14808,21 @@
     }, true);
     overlay.addEventListener("click", (event) => {
       const target = event.target instanceof Element ? event.target : event.target?.parentElement;
+      const usageUnit = target?.closest("[data-codex-plus-usage-unit]");
+      if (usageUnit) {
+        const policy = usageUnit.parentElement.querySelector("[data-codex-plus-usage-policy]");
+        const scale = Number(policy.dataset.usageScale);
+        const value = codexPlusBackendSettings[policy.name] ?? Math.round(Number(policy.defaultValue) * scale);
+        const next = usageCapacityScale = scale === 1 ? 1024 : 1;
+        policy.dataset.usageScale = String(next);
+        policy.min = String(usageCapacityMinMiB / next);
+        policy.max = String(usageCapacityMaxMiB / next);
+        policy.step = next === 1 ? "1" : "any";
+        policy.inputMode = next === 1 ? "numeric" : "decimal";
+        policy.defaultValue = policy.value = usagePolicyDisplay(value, next);
+        usageUnit.textContent = next === 1 ? "MiB" : "GiB";
+        return;
+      }
       // 拓展注册的菜单项。放在最前面是因为它的判定完全基于自己的 data 属性，
       // 与下面那些内置分支不会重叠；万一将来重叠，也应当由拓展优先拿到。
       if (handleCodexPlusExtensionMenuClick(target)) return;
@@ -24794,8 +24890,15 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     return `<button type="button" class="codex-plus-toggle" role="switch" aria-label="${escapeHtml(label)}" aria-checked="${String(on)}" data-enabled="${String(on)}" data-pending="${String(Boolean(codexPlusWeixinPageState.busy))}" data-codex-weixin-toggle="${field}" ${off ? "disabled" : ""}><span></span></button>`;
   }
 
+  function codexPlusWeixinFieldDisplay(field, value) {
+    return field === "weixinConnectWorkDir"
+      ? value.replace(/^\\\\\?\\UNC\\(?=[^\\]+\\[^\\]+)/i, "\\\\").replace(/^\\\\\?\\(?=[A-Za-z]:\\)/, "")
+      : value;
+  }
+
   function codexPlusWeixinInput(field, value, label, placeholder = "") {
-    return `<input class="codex-plus-provider-input codex-plus-service-input codex-plus-weixin-input" type="text" data-codex-weixin-field="${field}" value="${escapeHtml(value || "")}" placeholder="${escapeHtml(placeholder)}" aria-label="${escapeHtml(label)}" title="${escapeHtml(value || "")}" spellcheck="false" autocomplete="off">`;
+    const display = escapeHtml(codexPlusWeixinFieldDisplay(field, value || ""));
+    return `<input class="codex-plus-provider-input codex-plus-service-input codex-plus-weixin-input" type="text" data-codex-weixin-field="${field}" value="${display}" placeholder="${escapeHtml(placeholder)}" aria-label="${escapeHtml(label)}" title="${display}" spellcheck="false" autocomplete="off">`;
   }
 
   /**
@@ -24902,8 +25005,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       target.blur();
     } else if (typing && event.key === "Escape") {
       // 放弃这次输入：恢复成已保存的值。
-      const saved = codexPlusWeixinPageState.data?.settings?.[target.getAttribute("data-codex-weixin-field")];
-      if (typeof saved === "string") target.value = saved;
+      const field = target.getAttribute("data-codex-weixin-field");
+      const saved = codexPlusWeixinPageState.data?.settings?.[field];
+      if (typeof saved === "string") target.value = codexPlusWeixinFieldDisplay(field, saved);
       target.blur();
     }
   }
@@ -24920,7 +25024,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       return;
     }
     const saved = codexPlusWeixinPageState.data?.settings?.[field] ?? "";
-    if (value === saved) return;
+    if (value === saved || value === codexPlusWeixinFieldDisplay(field, saved)) return;
     void codexPlusWeixinSave({ [field]: value });
   }
 
@@ -31517,12 +31621,11 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       return codexThreadModelRequestState(String(params.method), params.params, result);
     }
     const requestMethod = String(method || "");
+    // thread/fork 的 params.threadId 是父会话 ID，新分叉会话 ID 只在 result 里（#3615）。
     const threadId = String(
-      params?.threadId
-      || params?.conversationId
-      || result?.thread?.id
-      || result?.threadId
-      || ""
+      requestMethod === "thread/fork"
+        ? (result?.thread?.id || result?.threadId || "")
+        : (params?.threadId || params?.conversationId || result?.thread?.id || result?.threadId || "")
     ).trim();
     const model = String(params?.collaborationMode?.settings?.model
       || params?.model || result?.model || result?.thread?.model || "").trim();
@@ -31576,6 +31679,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       return nested === params.params ? params : { ...params, params: nested };
     }
     if (["thread/start", "thread/fork"].includes(method)) {
+      // 原生继承分支禁止同时传 config；其父会话已持有上下文快照。
+      if (method === "thread/fork" && params?.experimentalPredictionMode === true) return params;
       const context = await codexThreadRuntimeContext(params);
       return context ? { ...params, config: { ...params.config, ...context.config } } : params;
     }
@@ -31631,13 +31736,21 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       return;
     }
     const state = codexThreadModelRequestState(method, params, result);
-    if (!state.threadId || !["thread/start", "thread/fork"].includes(method)
-        || !params?.config?.model_context_window) return;
+    if (!state.threadId || !["thread/start", "thread/fork"].includes(method)) return;
+    const contexts = window.__codexPlusThreadContexts ||= new Map();
+    if (method === "thread/fork" && params?.experimentalPredictionMode === true) {
+      const parentId = String(params?.threadId || params?.conversationId || "").trim();
+      const inherited = parentId ? contexts.get(parentId) : undefined;
+      if (!inherited) return;
+      contexts.set(state.threadId, inherited);
+      if (contexts.size > 256) contexts.delete(contexts.keys().next().value);
+      return;
+    }
+    if (!params?.config?.model_context_window) return;
     const config = {
       model_context_window: params.config.model_context_window,
       model_auto_compact_token_limit: params.config.model_auto_compact_token_limit,
     };
-    const contexts = window.__codexPlusThreadContexts ||= new Map();
     contexts.set(state.threadId, codexThreadContextSignature(config));
     if (contexts.size > 256) contexts.delete(contexts.keys().next().value);
   }
@@ -42210,9 +42323,16 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         || !Array.isArray(expr[3])) return;
     let handler = null;
     if (expr[2][0] === "startConversation") {
-      // 新会话 id 只在 startConversation 的回包里；不改回包，只把发出时的连接快照记到这个会话上。
-      if (!codexPlusRpcWantsStartNotes(codexPlusRpcReceiverHost(port, expr))) return;
+      // 新会话 id 只在 startConversation 的回包里；不改回包，只把发出时的连接/上下文快照记到这个会话上。
+      const hostId = codexPlusRpcReceiverHost(port, expr);
+      if (!codexPlusRpcWantsStartNotes(hostId) && !(hostId === "local" && codexPlusRpcContextEnabled())) return;
       handler = { extend: (result) => { codexPlusRpcNoteConversationStart(frame, result); return null; } };
+    } else if (expr[2][0] === "sendRequest" && ["thread/start", "thread/fork"].includes(expr[3][0])) {
+      // 26.1201+ 侧边聊天分叉 / 新建会话经 sendRequest 发出，回包带回新会话 id；
+      // 必须把发出时注入的上下文配置记到新会话上，避免首轮 turn/start 触发 60 秒卸载等待（#3615）。
+      const hostId = codexPlusRpcReceiverHost(port, expr);
+      if (hostId !== "local" || !codexPlusRpcContextEnabled()) return;
+      handler = { extend: (result) => { codexPlusRpcNoteSendRequestContext(frame, result); return null; } };
     } else {
       if (typeof codexPlusPluginNativeRpcHandler !== "function" || expr[2][0] !== "sendRequest"
           || typeof expr[3][0] !== "string" || !expr[3][0].startsWith("plugin/")) return;
@@ -42335,6 +42455,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         const nextExpr = nextFrame[1];
         const nextArgs = nextExpr[3];
         const params = await prepareCodexThreadContextStart(method, codexPlusRpcDecode(nextArgs[1]), hostId);
+        codexPlusRpcStartRecords.set(frame, { method, params });
         return ["push", [...nextExpr.slice(0, 3), [method, codexPlusRpcEncode(params), ...nextArgs.slice(2)],
           ...nextExpr.slice(4)], ...nextFrame.slice(2)];
       };
@@ -42367,17 +42488,31 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       ? applyCodexManagedSessionConnection("thread/start", params, hostId) : params;
   }
 
+  function codexPlusRpcNoteSendRequestContext(frame, result) {
+    const record = codexPlusRpcStartRecords.get(frame);
+    codexPlusRpcStartRecords.delete(frame);
+    if (!record || !result) return;
+    if (typeof noteCodexThreadRuntimeContext === "function") {
+      noteCodexThreadRuntimeContext(record.method, record.params, result, "local");
+    }
+  }
+
   function codexPlusRpcNoteConversationStart(frame, result) {
     const record = codexPlusRpcStartRecords.get(frame);
+    codexPlusRpcStartRecords.delete(frame);
     const threadId = result?.conversationId;
     if (!record || typeof threadId !== "string" || !threadId) return;
-    codexPlusRpcStartRecords.delete(frame);
     const started = { thread: { id: threadId } };
-    if (typeof noteCodexGatewayThreadStart === "function") {
-      noteCodexGatewayThreadStart("thread/start", record.params, started, "local", record.generation);
+    if (record.startNotes) {
+      if (typeof noteCodexGatewayThreadStart === "function") {
+        noteCodexGatewayThreadStart("thread/start", record.params, started, "local", record.generation);
+      }
+      if (typeof noteCodexManagedSessionStart === "function") {
+        noteCodexManagedSessionStart("thread/start", record.params, started, "local");
+      }
     }
-    if (typeof noteCodexManagedSessionStart === "function") {
-      noteCodexManagedSessionStart("thread/start", record.params, started, "local");
+    if (record.refreshContext && typeof noteCodexThreadRuntimeContext === "function") {
+      noteCodexThreadRuntimeContext("thread/start", record.params, started, "local");
     }
   }
 
@@ -42410,10 +42545,10 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         let params = codexPlusRpcDecode(nextArgs[0]);
         if (startNotes) params = await codexPlusRpcPrepareConversationStart(params, hostId);
         if (refreshContext) params = await prepareCodexThreadContextStart("thread/start", params, hostId);
-        if (startNotes) {
-          const generation = typeof prepareCodexGatewayReconnect === "function"
+        if (startNotes || refreshContext) {
+          const generation = startNotes && typeof prepareCodexGatewayReconnect === "function"
             ? await prepareCodexGatewayReconnect("thread/start", params, hostId) : undefined;
-          codexPlusRpcStartRecords.set(frame, { params, generation });
+          codexPlusRpcStartRecords.set(frame, { params, generation, startNotes, refreshContext });
         }
         return ["push", [...nextExpr.slice(0, 3), [codexPlusRpcEncode(params), ...nextArgs.slice(1)],
           ...nextExpr.slice(4)], ...nextFrame.slice(2)];
@@ -52535,8 +52670,24 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   const codexPlusComposerSlashPanelId = "codex-plus-slash-skills-bar";
   let codexPlusQuickSkillsCache = { loadedAt: 0, items: [] };
   let codexPlusEnhancePending = false;
+  let codexPlusSlashBarSyncToken = 0;
+  let codexPlusSlashBarEditor = null;
+  let codexPlusSlashBarHref = "";
 
   const _composerHelperL = (zh, en) => (typeof codexPlusL === "function" ? codexPlusL(zh, en) : zh);
+
+  function codexPlusSlashSkillsBarEnabled() {
+    if (typeof codexPlusBackendSettings === "object" && codexPlusBackendSettings) {
+      if (codexPlusBackendSettings.enhancementsEnabled === false) return false;
+      if (codexPlusBackendSettings.codexAppSlashSkillsBar === false) return false;
+    }
+    if (typeof codexPlusSettings === "function") {
+      try {
+        if (codexPlusSettings().slashSkillsBar === false) return false;
+      } catch (_) {}
+    }
+    return true;
+  }
 
   function codexPlusFindComposerEditor(target) {
     const el = target && target.nodeType === 1 ? target : target?.parentElement;
@@ -52627,6 +52778,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   }
 
   function codexPlusHideSlashSkillsBar() {
+    codexPlusSlashBarSyncToken += 1;
+    codexPlusSlashBarEditor = null;
+    codexPlusSlashBarHref = "";
     document.getElementById(codexPlusComposerSlashPanelId)?.remove();
   }
 
@@ -52654,7 +52808,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   }
 
   async function codexPlusSyncSlashSkillsBar(editor) {
-    if (codexPlusBackendSettings?.enhancementsEnabled === false) {
+    if (!codexPlusSlashSkillsBarEnabled()) {
       codexPlusHideSlashSkillsBar();
       return;
     }
@@ -52663,12 +52817,27 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       codexPlusHideSlashSkillsBar();
       return;
     }
+    const token = ++codexPlusSlashBarSyncToken;
+    const startHref = String(window.location?.href || "");
     const skills = await codexPlusLoadQuickSkills();
-    if (!skills.length) {
+    if (token !== codexPlusSlashBarSyncToken) {
+      return;
+    }
+    if (!codexPlusSlashSkillsBarEnabled() || !editor?.isConnected || String(window.location?.href || "") !== startHref) {
       codexPlusHideSlashSkillsBar();
       return;
     }
-    const q = found.query.toLowerCase();
+    const activeEl = document.activeElement;
+    if (activeEl && activeEl !== document.body && codexPlusFindComposerEditor(activeEl) !== editor) {
+      codexPlusHideSlashSkillsBar();
+      return;
+    }
+    const latestFound = codexPlusSlashQueryBeforeCaret(editor);
+    if (!latestFound || !skills.length) {
+      codexPlusHideSlashSkillsBar();
+      return;
+    }
+    const q = latestFound.query.toLowerCase();
     const matches = skills
       .filter((s) => !q || String(s.id || "").toLowerCase().includes(q) || String(s.name || "").toLowerCase().includes(q))
       .slice(0, 6);
@@ -52676,6 +52845,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       codexPlusHideSlashSkillsBar();
       return;
     }
+    codexPlusSlashBarEditor = editor;
+    codexPlusSlashBarHref = startHref;
     let bar = document.getElementById(codexPlusComposerSlashPanelId);
     if (!bar) {
       bar = document.createElement("div");
@@ -52716,10 +52887,20 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       btn.style.cssText = "cursor:pointer;border:0;border-radius:6px;padding:3px 8px;background:var(--color-token-list-hover-background,rgba(255,255,255,.08));color:inherit;font:inherit";
       btn.addEventListener("mousedown", (event) => {
         event.preventDefault();
-        codexPlusInsertSkillTrigger(editor, skill.id, found.replaceLen);
+        codexPlusInsertSkillTrigger(editor, skill.id, latestFound.replaceLen);
       });
       bar.appendChild(btn);
     }
+  }
+
+  function codexPlusSubscribeComposerEvent(event, handler) {
+    if (typeof codexPlusExtensionListeners === "undefined" || !codexPlusExtensionListeners) return;
+    let bucket = codexPlusExtensionListeners.get(event);
+    if (!bucket) {
+      bucket = new Set();
+      codexPlusExtensionListeners.set(event, bucket);
+    }
+    bucket.add({ scriptKey: "builtin:composer-helpers", handler });
   }
 
   function installCodexPlusComposerHelpers() {
@@ -52727,9 +52908,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     window.__codexPlusComposerHelpersInstalled = true;
     // 在 window 捕获阶段拦截 Mod+Shift+E，避免 Codex 在 document 捕获阶段截走按键。
     window.addEventListener("keydown", (event) => {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" || (event.key === "Enter" && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey)) {
         codexPlusHideSlashSkillsBar();
-        return;
+        if (event.key === "Escape") return;
       }
       const mod = (typeof codexPlusIsMacPlatform !== "undefined" && codexPlusIsMacPlatform)
         ? (event.metaKey && !event.ctrlKey)
@@ -52743,6 +52924,10 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       }
     }, true);
     document.addEventListener("input", (event) => {
+      if (!codexPlusSlashSkillsBarEnabled()) {
+        codexPlusHideSlashSkillsBar();
+        return;
+      }
       const editor = codexPlusFindComposerEditor(event.target);
       if (!editor) {
         codexPlusHideSlashSkillsBar();
@@ -52750,13 +52935,54 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       }
       void codexPlusSyncSlashSkillsBar(editor);
     }, true);
+    document.addEventListener("focusin", (event) => {
+      if (!codexPlusSlashBarEditor) return;
+      if (codexPlusFindComposerEditor(event.target) !== codexPlusSlashBarEditor) {
+        codexPlusHideSlashSkillsBar();
+      }
+    }, true);
     document.addEventListener("focusout", () => {
       window.setTimeout(() => {
-        if (!codexPlusFindComposerEditor(document.activeElement)) {
+        const stillSameEditor = !!codexPlusSlashBarEditor
+          && codexPlusSlashBarEditor.isConnected
+          && String(window.location?.href || "") === codexPlusSlashBarHref
+          && codexPlusFindComposerEditor(document.activeElement) === codexPlusSlashBarEditor
+          && !!codexPlusSlashQueryBeforeCaret(codexPlusSlashBarEditor);
+        if (!stillSameEditor) {
           codexPlusHideSlashSkillsBar();
         }
       }, 150);
     }, true);
+    window.addEventListener("pointerdown", (event) => {
+      const bar = document.getElementById(codexPlusComposerSlashPanelId);
+      if (!bar && !codexPlusSlashBarEditor) return;
+      const target = event.target;
+      const inBar = !!(bar && target && bar.contains?.(target));
+      const inEditor = !!(codexPlusSlashBarEditor && target && codexPlusSlashBarEditor.contains?.(target));
+      if (!inBar && !inEditor) {
+        codexPlusHideSlashSkillsBar();
+      }
+    }, true);
+    window.addEventListener("popstate", codexPlusHideSlashSkillsBar);
+    window.addEventListener("hashchange", codexPlusHideSlashSkillsBar);
+    if (window.history && !window.__codexPlusComposerHistoryPatched) {
+      window.__codexPlusComposerHistoryPatched = true;
+      for (const method of ["pushState", "replaceState"]) {
+        const original = window.history[method];
+        if (typeof original !== "function") continue;
+        window.history[method] = function (...args) {
+          const result = original.apply(this, args);
+          codexPlusHideSlashSkillsBar();
+          return result;
+        };
+      }
+    }
+    codexPlusSubscribeComposerEvent("sessionContext/changed", () => codexPlusHideSlashSkillsBar());
+    const syncSettings = () => {
+      if (!codexPlusSlashSkillsBarEnabled()) codexPlusHideSlashSkillsBar();
+    };
+    codexPlusSubscribeComposerEvent("settings/changed", syncSettings);
+    codexPlusSubscribeComposerEvent("settings/loaded", syncSettings);
   }
   installCodexPlusComposerHelpers();
   /**

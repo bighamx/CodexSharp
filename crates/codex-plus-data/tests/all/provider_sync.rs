@@ -1606,11 +1606,13 @@ fn provider_sync_reports_rollback_when_rewrite_write_fails() {
     fs::create_dir(&home).unwrap();
     write_provider_config(&home, "apigather");
     let first_rollout = home.join("sessions/rollout-a.jsonl");
-    let blocked_rollout = home.join("sessions/rollout-b.jsonl");
+    // 原文件名合法，但带唯一临时后缀的文件名超过文件系统上限。
+    let blocked_rollout = home
+        .join("sessions")
+        .join(format!("rollout-b-{}.jsonl", "x".repeat(239)));
     write_rollout(&first_rollout, "openai", "thread-a", "C:/workspace");
     write_rollout(&blocked_rollout, "openai", "thread-b", "C:/workspace");
     let original_first_rollout = fs::read(&first_rollout).unwrap();
-    fs::create_dir(blocked_rollout.with_extension("jsonl.tmp")).unwrap();
     let mut progress = Vec::new();
 
     let result = run_provider_sync_with_target_and_progress(Some(&home), None, |event| {
@@ -4700,20 +4702,29 @@ fn session_index_cleanup_write_failure_reports_backup_and_preserves_original() {
     fs::create_dir(&home).unwrap();
     let stale_id = "019f4e36-490e-7ae0-8e78-a8b3ab33a428";
     let original = format!("{}\n", session_index_line(stale_id, "stale"));
-    let index_path = home.join("session_index.jsonl");
-    fs::write(&index_path, &original).unwrap();
-    let preview = preview_session_index_cleanup(Some(&home)).unwrap();
-    // 原子写临时文件已按 pid/seq 命名（上游 #3559），预建 `.tmp` 目录不再挡得住；
-    // 且备份在写入前完成，事后把 home 改成不可写也来不及。改为把目标文件设成只读，
-    // 让 Windows 的替换步骤（MoveFileExW 遇只读目标）失败，仍走同一条「原子写入失败」分支。
-    #[cfg(windows)]
+    let index = home.join("session_index.jsonl");
+    #[cfg(unix)]
     {
-        let mut perms = fs::metadata(&index_path).unwrap().permissions();
-        perms.set_readonly(true);
-        fs::set_permissions(&index_path, perms).unwrap();
+        // 原子写遵循软链接；目标可读，添加临时后缀后无法创建。
+        let target = home.join(format!("{}.jsonl", "x".repeat(249)));
+        fs::write(&target, &original).unwrap();
+        std::os::unix::fs::symlink(&target, &index).unwrap();
     }
-    #[cfg(not(windows))]
-    let _ = &index_path;
+    #[cfg(windows)]
+    fs::write(&index, &original).unwrap();
+    let preview = preview_session_index_cleanup(Some(&home)).unwrap();
+    #[cfg(windows)]
+    let _held_index = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        // 允许读取和备份，但不允许原子替换目标。
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
+            .open(&index)
+            .unwrap()
+    };
 
     let error = apply_session_index_cleanup(
         Some(&home),
