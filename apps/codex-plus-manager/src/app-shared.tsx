@@ -62,6 +62,8 @@ export const enhancementPlatform = enhancementPlatformFromUserAgent(navigator.us
 export const APP_LOGO_URL = new URL("./assets/codex-plus-logo.png", import.meta.url).href;
 
 export const defaultSettings: BackendSettings = {
+  sessionSourceRules: [],
+  sessionRetentionPolicies: [],
   ...defaultWhaleBalanceSettings(),
   codexAppPath: "",
   codexAppAutoTakeover: false,
@@ -814,6 +816,8 @@ export function normalizeSettings(settings: BackendSettings): BackendSettings {
   return syncLegacyRelayFields({
     ...defaultSettings,
     ...settings,
+    sessionSourceRules: settings.sessionSourceRules ?? [],
+    sessionRetentionPolicies: settings.sessionRetentionPolicies ?? [],
     hiddenSidebarAgents: normalizeHiddenSidebarAgents(settings.hiddenSidebarAgents),
     usageHistoryEnabled: settings.usageHistoryEnabled === true,
     ...normalizeWhaleBalanceSettings(settings),
