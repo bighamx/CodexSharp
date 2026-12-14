@@ -170,6 +170,7 @@ function runtime(initial = catalog({ "group/stable": "Before rename" }), include
     location: { href: "https://codex.test/", pathname: "/", search: "", hash: "" },
     navigator: { userAgent: "node-test", language: "en" }, performance: { getEntriesByType: () => [] },
     MutationObserver: class { observe() {} disconnect() {} },
+    crypto: { randomUUID: () => "00000000-0000-4000-8000-000000000000" },
     __codexSessionDeleteBridge: async (path: string) => {
       paths.push(path);
       if (path === "/settings/get") return { enhancementsEnabled: true, modelCatalogFingerprint: fingerprint };

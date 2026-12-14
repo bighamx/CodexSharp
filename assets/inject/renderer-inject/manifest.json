@@ -8,7 +8,7 @@
     {
       "name": "01-i18n-en.generated.js",
       "description": "注入页英文词典与模式表（由 assemble-inject-i18n.mjs 生成）",
-      "lines": 2996
+      "lines": 3035
     },
     {
       "name": "01-registry.js",
@@ -178,12 +178,22 @@
     {
       "name": "91-extension-api.js",
       "description": "对外接口层 window.codexPlus：路由白名单、UI 注册、toast",
-      "lines": 596
+      "lines": 597
     },
     {
       "name": "91-extension-runtime.js",
       "description": "拓展运行时内核 codexPlus.extension：实例寿命、自动撤销、事件总线与 waterfall 中间件",
       "lines": 1763
+    },
+    {
+      "name": "91-remote-events.js",
+      "description": "远控索引变更订阅、原生历史分页和会话操作白名单",
+      "lines": 109
+    },
+    {
+      "name": "91-remote-sessions.js",
+      "description": "远控使用本机桌面原生会话管理器，固定动作与实时订阅",
+      "lines": 492
     },
     {
       "name": "91-extension-rpc.js",
@@ -198,7 +208,7 @@
     {
       "name": "92-extension-slots.js",
       "description": "拓展消息插槽（操作按钮、装饰）与右侧面板",
-      "lines": 751
+      "lines": 757
     },
     {
       "name": "92-extension-extras.js",
@@ -253,7 +263,7 @@
     {
       "name": "96-builtin-extensions.js",
       "description": "内置拓展：自带功能挂到拓展内核（可停用、可被 replaces 顶替）、多开身份提示、会话标题中间件",
-      "lines": 466
+      "lines": 468
     },
     {
       "name": "96-paste-fix.js",
