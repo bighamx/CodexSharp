@@ -790,6 +790,21 @@ impl DefaultModelSelection {
     }
 }
 
+/// 两个记忆阶段各自保存选择类型。供应商短名可被复用，删除后保留失效记录。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum MemoryTarget {
+    Provider {
+        #[serde(flatten)]
+        selection: DefaultModelSelection,
+        /// 仅由选择器显式重选时传入，旧页面回写草稿不能解除删除标记。
+        #[serde(default, skip_serializing)]
+        reselect: bool,
+    },
+    Group,
+    Auto,
+}
+
 /// 一个 Agent 的网关绑定。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -836,6 +851,20 @@ pub struct AgentBinding {
     /// 改发到压缩模型时单独用的推理强度（如 low）；空串表示沿用原请求的推理强度。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub compaction_reasoning_effort: String,
+    /// 记忆提取模型（#3718，目前只有 Codex 用）：启用后在 config.toml 的 `[memories]` 写入
+    /// 托管 slug `cpx-memory/extract`，网关按该字段精确路由（`<供应商 id>/<模型>`、裸模型名或
+    /// `group/<组 id>`）；目标不可用时返回明确错误，不静默回退到其他供应商或默认模型。
+    /// 空串表示未指定，维持 Codex 现有默认行为。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub memory_extract_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_extract_target: Option<MemoryTarget>,
+    /// 记忆整合模型（#3718，目前只有 Codex 用）：启用后在 config.toml 的 `[memories]` 写入
+    /// 托管 slug `cpx-memory/consolidation`，语义同 `memory_extract_model`。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub memory_consolidation_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_consolidation_target: Option<MemoryTarget>,
     /// 写给 Agent 的上下文窗口（Claude Code 的 `CLAUDE_CODE_MAX_CONTEXT_TOKENS`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
@@ -873,6 +902,10 @@ impl Default for AgentBinding {
             title_model: String::new(),
             compaction_model: String::new(),
             compaction_reasoning_effort: String::new(),
+            memory_extract_model: String::new(),
+            memory_extract_target: None,
+            memory_consolidation_model: String::new(),
+            memory_consolidation_target: None,
             context_window: None,
             claude_enable_effort: false,
             pool_exclude: Vec::new(),
@@ -952,6 +985,67 @@ impl Default for KeyPolicy {
             mode: KeyRotationMode::default(),
             disable_on_auth_error: true,
             extra: Map::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentRole {
+    Coordinator,
+    Worker,
+    Reviewer,
+}
+
+impl AgentRole {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "coordinator" | "codex_plus_coordinator" => Some(Self::Coordinator),
+            "worker" | "codex_plus_worker" => Some(Self::Worker),
+            "reviewer" | "codex_plus_reviewer" => Some(Self::Reviewer),
+            _ => None,
+        }
+    }
+
+    pub fn agent_type(self) -> &'static str {
+        match self {
+            Self::Coordinator => "codex_plus_coordinator",
+            Self::Worker => "codex_plus_worker",
+            Self::Reviewer => "codex_plus_reviewer",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Coordinator => "coordinator",
+            Self::Worker => "worker",
+            Self::Reviewer => "reviewer",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultiAgentRouting {
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub enabled: bool,
+    /// 只把经 Codex # 委派的 Codex CLI 子任务按角色模型组启动。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub route_codex_cli_tasks: bool,
+    #[serde(default)]
+    pub coordinator_group: String,
+    #[serde(default)]
+    pub worker_group: String,
+    #[serde(default)]
+    pub reviewer_group: String,
+}
+
+impl MultiAgentRouting {
+    pub fn group_for(&self, role: AgentRole) -> &str {
+        match role {
+            AgentRole::Coordinator => &self.coordinator_group,
+            AgentRole::Worker => &self.worker_group,
+            AgentRole::Reviewer => &self.reviewer_group,
         }
     }
 }
@@ -1053,6 +1147,9 @@ pub struct GatewaySettings {
         skip_serializing_if = "crate::gateway::redaction::RedactionSettings::is_default"
     )]
     pub redaction: crate::gateway::redaction::RedactionSettings,
+    /// 原生子智能体与显式使用 Codex # Gateway 的 Codex CLI 协作角色路由；默认关闭。
+    #[serde(default, skip_serializing_if = "is_default_multi_agent_routing")]
+    pub multi_agent_routing: MultiAgentRouting,
     /// 旧版的全局生图模型，读的时候迁移给 Codex（见 [`read_store`]），之后不再写。
     #[serde(default, skip_serializing)]
     pub image_model: String,
@@ -1105,6 +1202,7 @@ impl Default for GatewaySettings {
             hide_own_models: Vec::new(),
             subagent_model_follow_request: false,
             redaction: crate::gateway::redaction::RedactionSettings::default(),
+            multi_agent_routing: MultiAgentRouting::default(),
             image_model: String::new(),
             app_version: String::new(),
             extra: Map::new(),
@@ -1120,6 +1218,10 @@ pub fn group_owner(agent: &str) -> &str {
         "claude-desktop-local" => "claude-desktop",
         other => other,
     }
+}
+
+fn is_default_multi_agent_routing(value: &MultiAgentRouting) -> bool {
+    value == &MultiAgentRouting::default()
 }
 
 impl GatewaySettings {

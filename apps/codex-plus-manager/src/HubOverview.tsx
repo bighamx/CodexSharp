@@ -6,7 +6,7 @@
  */
 import { flowProviderSlot } from "./flow-provider-colors";
 import "./flow-provider-colors.css";
-/** 网关总览：今日数字一排；任意 Agent → Codex # → 任意供应商的三列拓扑；最近请求列表。 */
+/** 网关总览：今日数字一排；任意 Agent → Codex++ → 任意供应商的三列拓扑；最近请求列表。 */
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowUpRight, ChevronDown, Plus } from "lucide-react";
 import { t, tf } from "./i18n";
@@ -100,8 +100,7 @@ export function HubOverview({
     onNavigate("gatewayProviders");
   };
 
-
-  // 参照 Cursor 的 Customize：顶部一排今日数字，中间一张拓扑卡（Codex # 的卖点：任意 Agent → 网关 → 多家供应商），
+  // 参照 Cursor 的 Customize：顶部一排今日数字，中间一张拓扑卡（Codex++ 的卖点：任意 Agent → 网关 → 多家供应商），
   // 下面「最近请求」一个列表。现状说明不再单独写一段，拓扑图自己就说明了。
   return (
     <div className="hub-page cx-page">
@@ -117,22 +116,12 @@ export function HubOverview({
 
       <CxCard className="hub-topology-card">
         <HubTopology className="hub-topology-compact" flow={flow} links={links}>
-          <HubTopologyColumns
-            agents={agents}
-            connected={connected}
-            error={error ?? undefined}
-            flow={flow}
-            onAddAgent={() => setAdding("agent")}
-            onAddProvider={() => setAdding("provider")}
-            onImport={() => setAdding("import")}
-            onOpenAgent={openAgent}
-            onOpenProvider={openProvider}
-            payload={payload}
-            pendingImports={pendingImports}
-            poolState={poolState}
-            providers={providers}
-            totals={totals}
-          />
+          {hubColumns({
+            agents, providers, totals, flow, payload, poolState, pendingImports, connected,
+            error: error ?? undefined, onOpenAgent: openAgent, onOpenProvider: openProvider,
+            onAddAgent: () => setAdding("agent"), onAddProvider: () => setAdding("provider"),
+            onImport: () => setAdding("import"),
+          })}
         </HubTopology>
       </CxCard>
 
@@ -151,6 +140,19 @@ export function HubOverview({
         </CxCard>
       </CxSection>
 
+      {adding === "agent" ? (
+        <AgentConnectDialog
+          busy={busy}
+          notify={notify}
+          onClose={() => setAdding(null)}
+          onManage={() => { setAdding(null); onNavigate("gateway"); }}
+          payload={payload}
+          run={run}
+        />
+      ) : null}
+      {adding === "provider" || adding === "import" ? (
+        <ProviderAdder busy={busy} notify={notify} onClose={() => setAdding(null)} payload={payload} run={run} startWith={adding === "import" ? "import" : "catalog"} />
+      ) : null}
     </div>
   );
 }
@@ -411,12 +413,8 @@ function FlowStreamLayer({ routes, paths, pathRefs }: {
   </g>;
 }
 
-/**
- * 拓扑三列（Agent / Codex # / 供应商）。总览页和首页卡片共用这一份，
- * 节点、供应商详情（协议·端点·模型数、Key、配额/余额、今日调用）两边必须完全一致；
- * 任何一侧再写一套简化版都会造成两页看起来不一样。
- */
-export function HubTopologyColumns({
+/** 三列节点渲染：总览页与首页拓扑卡共用同一份，避免两处布局漂移。 */
+function hubColumns({
   agents,
   providers,
   totals,
@@ -449,93 +447,97 @@ export function HubTopologyColumns({
 }) {
   return (
     <>
-          <div className="hub-col">
-            <div className="hub-col-head"><span>{t("Agent")}</span><span>{t("请求")}</span></div>
-            {agents.map((agent) => (
-              <AgentNode agent={agent} busy={flow.busy.has(agentLinkKey(agent.id))} key={agent.id} onOpen={() => onOpenAgent(agent.id)} />
-            ))}
-            <button className="hub-node hub-node-ghost" onClick={onAddAgent} type="button">
-              <Plus aria-hidden="true" className="h-4 w-4" />
-              {t("接入 Agent")}
-            </button>
-          </div>
+        <div className="hub-col">
+          <div className="hub-col-head"><span>{t("Agent")}</span><span>{t("请求")}</span></div>
+          {agents.map((agent) => (
+            <AgentNode agent={agent} busy={flow.busy.has(agentLinkKey(agent.id))} key={agent.id} onOpen={() => onOpenAgent(agent.id)} />
+          ))}
+          <button className="hub-node hub-node-ghost" onClick={onAddAgent} type="button">
+            <Plus aria-hidden="true" className="h-4 w-4" />
+            {t("接入 Agent")}
+          </button>
+        </div>
 
-          <div className="hub-core" data-busy={flow.busy.size > 0 || undefined} data-node="hub" data-running={payload?.helperRunning ?? false}>
-            <div className="hub-core-head">
-              <img alt="" src={APP_LOGO_URL} />
-              <span>
-                <strong>Codex #</strong>
-                <span className="hub-addr">
-                  <i className="hub-dot" data-tone={payload?.helperRunning ? "ok" : "off"} />
-                  {payload ? `127.0.0.1:${payload.port}` : error ? t("读取失败") : t("读取中…")}
-                </span>
+        <div className="hub-core" data-busy={flow.busy.size > 0 || undefined} data-node="hub" data-running={payload?.helperRunning ?? false}>
+          <div className="hub-core-head">
+            <img alt="" src={APP_LOGO_URL} />
+            <span>
+              <strong>Codex #</strong>
+              <span className="hub-addr">
+                <i className="hub-dot" data-tone={payload?.helperRunning ? "ok" : "off"} />
+                {payload ? `127.0.0.1:${payload.port}` : error ? t("读取失败") : t("读取中…")}
               </span>
-            </div>
-            {/* 能力说明压成一行小字；完整说明放在悬停提示里，不在页面上再写一段。 */}
-            <p
-              className="hub-caps"
-              title={!payload
-                ? t("正在读取本地服务状态…")
-                : tf("{0} 个 Agent 通过 Codex # 共用 {1} 个供应商。请求按模型名路由，Key 冷却或供应商熔断时自动换上游。", [connected, providers.length])}
-            >
-              {[
-                t("按模型名路由"),
-                t("协议互转"),
-                payload?.gateway.keyPolicy.mode === "roundRobin" ? t("逐请求轮换 Key") : t("会话粘性 Key"),
-                ...(payload?.groups.length ? [tf("{0} 个模型组", [payload.groups.length])] : []),
-              ].join(" · ")}
-            </p>
-            <dl>
-              <div><dt>{t("请求")}</dt><dd>{totals.requests}</dd></div>
-              <div><dt>{t("换上游")}</dt><dd data-tone={totals.rerouted ? "warn" : undefined}>{totals.rerouted}</dd></div>
-              <div><dt>{t("冷却 Key")}</dt><dd data-tone={totals.coolingKeys ? "warn" : undefined}>{totals.coolingKeys}</dd></div>
-              <div><dt>{t("熔断")}</dt><dd data-tone={totals.openBreakers ? "err" : undefined}>{totals.openBreakers}</dd></div>
-            </dl>
+            </span>
           </div>
+          {/* 能力说明压成一行小字；完整说明放在悬停提示里，不在页面上再写一段。 */}
+          <p
+            className="hub-caps"
+            title={!payload
+              ? t("正在读取本地服务状态…")
+              : tf("{0} 个 Agent 通过 Codex # 共用 {1} 个供应商。请求按模型名路由，Key 冷却或供应商熔断时自动换上游。", [connected, providers.length])}
+          >
+            {[
+              t("按模型名路由"),
+              t("协议互转"),
+              payload?.gateway.keyPolicy.mode === "roundRobin" ? t("逐请求轮换 Key") : t("会话粘性 Key"),
+              ...(allGroups(payload).length ? [tf("{0} 个模型组", [allGroups(payload).length])] : []),
+            ].join(" · ")}
+          </p>
+          <dl>
+            <div title={t("本次启动后经过本地服务的近期请求数")}><dt>{t("近期请求")}</dt><dd>{totals.requests}</dd></div>
+            <div><dt>{t("换上游")}</dt><dd data-tone={totals.rerouted ? "warn" : undefined}>{totals.rerouted}</dd></div>
+            <div><dt>{t("冷却 Key")}</dt><dd data-tone={totals.coolingKeys ? "warn" : undefined}>{totals.coolingKeys}</dd></div>
+            <div><dt>{t("熔断")}</dt><dd data-tone={totals.openBreakers ? "err" : undefined}>{totals.openBreakers}</dd></div>
+          </dl>
+        </div>
 
-          <div className="hub-col">
-            <div className="hub-col-head"><span>{t("共享供应商")}</span><span>{t("今日调用")}</span></div>
-            {poolState === "loading" ? <p className="hub-empty">{error ? t("读取失败") : t("读取中…")}</p> : null}
-            {poolState === "empty" ? <p className="hub-empty">{t("共享供应商还是空的。")}</p> : null}
-            {poolState === "allOff" ? <p className="hub-empty">{tf("池里的 {0} 个供应商都已关闭。", [payload?.pool.length ?? 0])}</p> : null}
-            {poolState === "empty" && pendingImports ? (
-              <button className="hub-node hub-node-ghost hub-node-import" onClick={onImport} type="button">
-                {tf("导入直连模式的 {0} 个供应商", [pendingImports])}
-              </button>
-            ) : null}
-            {providers.map((provider) => {
-              const entry = payload?.pool.find((item) => item.id === provider.id);
-              const providerBusy = flow.busy.has(providerLinkKey(provider.id)) || provider.status.state === "busy";
-              return (
-              <button className="hub-node" data-busy={providerBusy || undefined} data-node={`provider:${provider.id}`} data-flow-provider={flowProviderSlot(provider.id)} key={provider.id} onClick={() => onOpenProvider(provider.id)} title={provider.name} type="button">
-                <i className="flow-provider-mark" aria-hidden="true" />
-                <Avatar baseUrl={provider.baseUrl} name={provider.name} size="sm" />
-                <span className="hub-node-text">
-                  <strong>
-                    <span className="hub-node-name">{provider.name}</span>
-                    {provider.status.state === "cooling" ? <i className="hub-dot" data-tone="warn" /> : null}
-                  </strong>
-                  {provider.status.state !== "idle" || !entry ? (
-                    <small data-state={provider.status.state}>
-                      {provider.status.state === "idle" ? <KeyCount count={provider.keyCount} /> : <MemberStatusLabel status={provider.status} />}
-                    </small>
-                  ) : null}
-                  {entry ? <span className="hub-provider-readings">
-                    <span>{providerRowSubtitle(entry, payload)}</span>
-                    <ProviderRowReadings entry={entry} />
-                  </span> : null}
-                </span>
-                {provider.calls !== null ? <span className="hub-node-num">{provider.calls}</span> : null}
-              </button>
-              );
-            })}
-            <button className="hub-node hub-node-ghost" onClick={onAddProvider} type="button">
-              <Plus aria-hidden="true" className="h-4 w-4" />
-              {t("添加供应商")}
+        <div className="hub-col">
+          <div className="hub-col-head"><span>{t("共享供应商")}</span><span>{t("今日调用")}</span></div>
+          {poolState === "loading" ? <p className="hub-empty">{error ? t("读取失败") : t("读取中…")}</p> : null}
+          {poolState === "empty" ? <p className="hub-empty">{t("共享供应商还是空的。")}</p> : null}
+          {poolState === "allOff" ? <p className="hub-empty">{tf("池里的 {0} 个供应商都已关闭。", [payload?.pool.length ?? 0])}</p> : null}
+          {poolState === "empty" && pendingImports ? (
+            <button className="hub-node hub-node-ghost hub-node-import" onClick={onImport} type="button">
+              {tf("导入直连模式的 {0} 个供应商", [pendingImports])}
             </button>
-          </div>
-            </>
+          ) : null}
+          {providers.map((provider) => {
+            const entry = payload?.pool.find((item) => item.id === provider.id);
+            const providerBusy = flow.busy.has(providerLinkKey(provider.id)) || provider.status.state === "busy";
+            return (
+            <button className="hub-node" data-busy={providerBusy || undefined} data-node={`provider:${provider.id}`} data-flow-provider={flowProviderSlot(provider.id)} key={provider.id} onClick={() => onOpenProvider(provider.id)} title={provider.name} type="button">
+              <i className="flow-provider-mark" aria-hidden="true" />
+              <Avatar baseUrl={provider.baseUrl} name={provider.name} size="sm" />
+              <span className="hub-node-text">
+                <strong>
+                  <span className="hub-node-name">{provider.name}</span>
+                  {provider.status.state === "cooling" ? <i className="hub-dot" data-tone="warn" /> : null}
+                </strong>
+                {provider.status.state !== "idle" || !entry ? (
+                  <small data-state={provider.status.state}>
+                    {provider.status.state === "idle" ? <KeyCount count={provider.keyCount} /> : <MemberStatusLabel status={provider.status} />}
+                  </small>
+                ) : null}
+                {entry ? <span className="hub-provider-readings">
+                  <span>{providerRowSubtitle(entry, payload)}</span>
+                  <ProviderRowReadings entry={entry} />
+                </span> : null}
+              </span>
+              {provider.calls !== null ? <span className="hub-node-num">{provider.calls}</span> : null}
+            </button>
+            );
+          })}
+          <button className="hub-node hub-node-ghost" onClick={onAddProvider} type="button">
+            <Plus aria-hidden="true" className="h-4 w-4" />
+            {t("添加供应商")}
+          </button>
+        </div>
+    </>
   );
+}
+
+export function HubTopologyColumns(props: Parameters<typeof hubColumns>[0]) {
+  return hubColumns(props);
 }
 
 /**
@@ -570,7 +572,6 @@ export function HubTopologyCard({
   const flowEntries = requestFlow.entries;
   const flow = useMemo(
     () => ({ busy: busyLinks(flowEntries), routes: liveFlowRoutes(flowEntries) }),
-    // 连线随进行中的请求、路由和响应阶段变化。
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [flowEntries.filter((entry) => entry.state === "running").map((entry) => `${entry.id}:${entry.relayId}:${entry.phase}:${entry.firstTokenMs}:${entry.estimatedOutputTokens}`).join("|")],
   );
@@ -581,25 +582,28 @@ export function HubTopologyCard({
   const [busy, setBusy] = useState<string | null>(null);
   const run: Run = makeRun(setBusy, publishGatewayPayload, notify);
   const poolState = hubPoolState(payload);
+  const openAgent = (id: string) => {
+    if (!payload?.agents.some((agent) => agent.agent === id)) {
+      onOpenAgent(id);
+      return;
+    }
+    gatewayJump.agent = id;
+    onNavigate("gateway");
+  };
+  const openProvider = (id: string) => {
+    gatewayJump.provider = id;
+    onNavigate("gatewayProviders");
+  };
   return (
     <>
     <CxCard className="hub-topology-card">
       <HubTopology className="hub-topology-compact" flow={flow} links={links}>
-        <HubTopologyColumns
-          agents={agents}
-          connected={connected}
-          flow={flow}
-          onAddAgent={() => setAdding("agent")}
-          onAddProvider={() => setAdding("provider")}
-          onImport={() => setAdding("import")}
-          onOpenAgent={onOpenAgent}
-          onOpenProvider={() => onNavigate("gatewayProviders")}
-          payload={payload}
-          pendingImports={pendingImports}
-          poolState={poolState}
-          providers={providers}
-          totals={totals}
-        />
+        {hubColumns({
+          agents, providers, totals, flow, payload, poolState, pendingImports, connected,
+          onOpenAgent: openAgent, onOpenProvider: openProvider,
+          onAddAgent: () => setAdding("agent"), onAddProvider: () => setAdding("provider"),
+          onImport: () => setAdding("import"),
+        })}
       </HubTopology>
     </CxCard>
 

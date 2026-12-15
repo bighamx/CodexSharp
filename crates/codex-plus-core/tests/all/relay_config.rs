@@ -963,7 +963,6 @@ fn apply_chat_protocol_relay_points_codex_to_local_responses_proxy() {
     assert!(!updated.contains("codex_plus_chat_base_url"));
 }
 
-#[test]
 /// 回归（issue #1604）：重启/注入路径写入聚合代理配置时，
 /// 必须保留 live auth.json 里已有的官方 OAuth token，不能整体覆盖。
 #[test]
@@ -1027,6 +1026,7 @@ fn apply_relay_config_with_session_provider_repairs_empty_auth_json() {
     );
 }
 
+#[test]
 fn openai_session_provider_rejects_chat_completions() {
     let temp = tempfile::tempdir().unwrap();
 
@@ -2549,7 +2549,6 @@ fn apply_relay_files_allows_empty_isolated_auth_json() {
     );
 }
 
-#[test]
 /// 回归（issue #1604）：低层 apply API 处理聚合 profile 时不能把 auth.json 写成空文件，
 /// 并且要保留 live 里已有的官方 OAuth token。
 #[test]
@@ -2640,6 +2639,7 @@ model_provider = "openai"
     );
 }
 
+#[test]
 fn lists_codex_context_entries_from_common_config() {
     let entries = list_context_entries_from_common_config(
         r#"[mcp_servers.context7]
@@ -5634,6 +5634,28 @@ fn uninstall_cleanup_without_config_is_noop() {
 }
 
 #[test]
+fn clear_relay_config_preserves_unrelated_custom_loopback_overrides() {
+    for url in [
+        "http://127.0.0.1:15721/v1",
+        "http://127.0.0.1:15721/gw/codex/v1",
+        "http://[::1]:15721/custom",
+        "https://localhost:15721/custom/backend-api",
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("config.toml");
+        std::fs::write(
+            &path,
+            format!("openai_base_url = '{url}'\nchatgpt_base_url = '{url}'\n"),
+        )
+        .unwrap();
+        clear_relay_config_to_home(home.path()).unwrap();
+        let config: toml::Value = std::fs::read_to_string(path).unwrap().parse().unwrap();
+        assert_eq!(config.get("openai_base_url").and_then(toml::Value::as_str), Some(url));
+        assert_eq!(config.get("chatgpt_base_url").and_then(toml::Value::as_str), Some(url));
+    }
+}
+
+#[test]
 fn clear_relay_config_removes_only_managed_openai_base_url() {
     let managed = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -5664,6 +5686,30 @@ base_url = "https://relay.example/v1"
     clear_relay_config_to_home(custom.path()).unwrap();
     let config = std::fs::read_to_string(custom.path().join("config.toml")).unwrap();
     assert!(config.contains(r#"openai_base_url = "https://user-openai.example/v1""#));
+
+    let foreign_loopback = tempfile::tempdir().unwrap();
+    std::fs::write(
+        foreign_loopback.path().join("config.toml"),
+        r#"openai_base_url = "http://127.0.0.1:3425/backend-api/codex"
+chatgpt_base_url = "https://localhost:57322/backend-api/"
+model_provider = "custom"
+
+[model_providers.custom]
+base_url = "http://127.0.0.1:3425/v1"
+
+[model_providers.codex_plus_managed]
+name = "OpenAI"
+wire_api = "responses"
+requires_openai_auth = true
+base_url = "http://127.0.0.1:3425/backend-api/codex"
+"#,
+    )
+    .unwrap();
+    clear_relay_config_to_home(foreign_loopback.path()).unwrap();
+    let config = std::fs::read_to_string(foreign_loopback.path().join("config.toml")).unwrap();
+    assert!(!config.contains("openai_base_url"), "{config}");
+    assert!(!config.contains("chatgpt_base_url"), "{config}");
+    assert!(!config.contains("127.0.0.1:3425"), "{config}");
 }
 
 #[test]
@@ -8727,7 +8773,7 @@ fn aggregate_memory_member_syncs_and_cleans_managed_memories_without_touching_us
         relay_mode: RelayMode::Aggregate,
         ..RelayProfile::default()
     };
-    let mut settings = codex_plus_core::settings::BackendSettings {
+    let settings = codex_plus_core::settings::BackendSettings {
         relay_profiles_enabled: true,
         active_relay_id: aggregate_profile.id.clone(),
         active_aggregate_relay_id: aggregate_profile.id.clone(),

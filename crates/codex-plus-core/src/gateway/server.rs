@@ -556,10 +556,19 @@ pub(crate) async fn open_responses_for_agent(
         .into_agent_scope(agent);
     let mut request: Value = serde_json::from_str(request_body)?;
     // 起名模型：Codex 给会话起名的请求改发到绑定指定的模型，不落到订阅额度上。
-    let title_model = route::title_model_override(&gateway, agent, &request);
+    // 记忆托管请求（cpx-memory/extract / cpx-memory/consolidation，#3718）由路由层按阶段严格解析，
+    // 不参与起名改写、子代理继承或已退役模型拦截。
+    let requested_model = request.get("model").and_then(Value::as_str).unwrap_or("");
+    let is_memory_request = crate::aggregate_catalog::is_aggregate_memory_model(requested_model);
+    let title_model = if is_memory_request {
+        None
+    } else {
+        route::title_model_override(&gateway, agent, &request)
+    };
     let conversation_request = title_model.is_none()
         && !route::is_codex_title_request(&request)
-        && request["model"] != crate::aggregate_catalog::CODEX_AUTO_REVIEW_MODEL;
+        && requested_model != crate::aggregate_catalog::CODEX_AUTO_REVIEW_MODEL
+        && !is_memory_request;
     if conversation_request {
         super::subagent_models::prepare(&gateway, agent, &mut request, session_headers).await?;
     }
@@ -589,7 +598,7 @@ pub(crate) async fn open_responses_for_agent(
     )?;
     crate::responses_websocket::restrict_plan(&mut plan)?;
     // 压缩模型（#3142）：压缩请求先改发到绑定里的压缩模型，失败回退原模型；没配置时照原样走。
-    let (outcome, compaction_notes) = super::compaction_model::open(
+    let (outcome, compaction_notes) = Box::pin(super::compaction_model::open(
         &settings,
         &gateway,
         agent,
@@ -611,7 +620,7 @@ pub(crate) async fn open_responses_for_agent(
             queue_timeout: key_pool::LIMIT_QUEUE_TIMEOUT,
         },
         conversation.as_deref(),
-    )
+    ))
     .await?;
     let trace = outcome.trace;
     let slot = outcome.slot;
@@ -653,6 +662,7 @@ fn cooling_response(
     trace: crate::request_log::RequestTrace,
 ) -> UpstreamProxyResponse {
     UpstreamProxyResponse {
+        web_search_context: None,
         status_code: 429,
         content_type: JSON.to_string(),
         is_stream: false,
@@ -926,6 +936,56 @@ async fn handle_gemini_models(
     Ok(())
 }
 
+/// 正文标识可能包含敏感信息。用原值的摘要区分会话，不能依赖每次请求重新编号的脱敏占位符。
+fn dsh_cache_digest(id: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    let digest = Sha256::new()
+        .chain_update(b"dsh:session:")
+        .chain_update(id.as_bytes())
+        .finalize();
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Uuid::from_bytes(bytes).to_string()
+}
+
+/// DSH 的 Chat 请求不一定带会话 ID。只用到第一条用户消息为止的前缀做缓存路由，
+/// 后续追加的工具结果和追问不影响它。没有用户消息时不能把公共系统提示当作会话。
+fn dsh_chat_cache_session(
+    agent: &ToolId,
+    dialect: &Dialect,
+    mut header: impl FnMut(&str) -> Option<String>,
+    request: &Value,
+    session: Option<&str>,
+) -> Option<String> {
+    if agent.as_str() != "dsh" || !matches!(dialect, Dialect::Chat { .. }) {
+        return None;
+    }
+    for name in ["thread-id", "session-id", "x-dsh-session-id", "x-thread-id"] {
+        if let Some(id) = header(name) {
+            return Some(id);
+        }
+    }
+    for object in [request, &request["metadata"]] {
+        for key in [
+            "thread_id", "threadId", "session_id", "sessionId", "conversation_id", "conversationId",
+        ] {
+            if let Some(id) = object[key]
+                .as_str()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            {
+                return Some(dsh_cache_digest(id));
+            }
+        }
+    }
+    if let Some(id) = session.map(str::trim).filter(|id| !id.is_empty()) {
+        return Some(id.to_string());
+    }
+    let messages = request.get("messages")?.as_array()?;
+    crate::gateway::chatgpt_backend::conversation_key("dsh:chat:", messages)
+}
+
 /// 对话入口：Claude Code 与通用 Agent 的 Anthropic Messages、通用 Agent 的 Chat Completions 和 Gemini。
 #[allow(clippy::too_many_arguments)]
 async fn handle_claude_messages(
@@ -980,9 +1040,32 @@ async fn handle_claude_messages(
             .and_then(Value::as_bool)
             .unwrap_or(false);
     }
-    let session = header_value_from_headers(headers, "x-claude-code-session-id")
-        .or_else(|| header_value_from_headers(headers, "session_id"))
-        .or_else(|| header_value_from_headers(headers, "x-session-id"))
+    let mut request = request;
+    // DSH 会将会话头补进已脱敏的正文，所有来源都要先检查。单独匹配，避免把
+    // 只存在于请求头的原值加入模型回复的占位符还原表。
+    let mut cache_redaction = if agent.as_str() == "dsh" && matches!(dialect, Dialect::Chat { .. }) {
+        crate::gateway::redaction::RedactionSession::from_settings(&gateway.redaction)
+    } else {
+        None
+    };
+    let mut protect = |key: &mut String| {
+        if let Some(redaction) = cache_redaction.as_mut()
+            && redaction.redact_str(key) != *key
+        {
+            *key = dsh_cache_digest(key);
+        }
+    };
+    if let Some(Value::String(key)) = request.get_mut("prompt_cache_key") {
+        protect(key);
+    }
+    let mut session_header = |name: &str| {
+        let mut value = header_value_from_headers(headers, name)?;
+        protect(&mut value);
+        Some(value)
+    };
+    let session = session_header("x-claude-code-session-id")
+        .or_else(|| session_header("session_id"))
+        .or_else(|| session_header("x-session-id"))
         .or_else(|| {
             request
                 .get("prompt_cache_key")
@@ -1002,11 +1085,13 @@ async fn handle_claude_messages(
     request_log.set_agent(&agent);
     let live_request_id = request_log.entry.id.clone();
 
+    let cache_session =
+        dsh_chat_cache_session(&agent, &dialect, session_header, &request, session.as_deref());
     let plan = match route::resolve_plan_for_request(
         gateway,
         &agent,
         &client_model,
-        session.as_deref(),
+        cache_session.as_deref().or(session.as_deref()),
         &request,
     ) {
         Ok(plan) => plan,
@@ -1017,7 +1102,6 @@ async fn handle_claude_messages(
         }
     };
     let mut redaction_session = crate::gateway::redaction::RedactionSession::from_settings(&gateway.redaction);
-    let mut request = request;
     if let Some(session) = redaction_session.as_mut() {
         session.redact_json_value(&mut request);
     }
@@ -1030,7 +1114,13 @@ async fn handle_claude_messages(
         }
     };
     let input_estimate = dialect.estimate_input_tokens(&request);
-    let outcome = pipeline::open(
+    let session_headers = ProxySessionHeaders {
+        session_id: session.as_deref(),
+        thread_id: None,
+        opencode_session: None,
+        client_identity: &[],
+    };
+    let outcome = pipeline::open_with_cache_session(
         &settings,
         &plan,
         GatewayRequest {
@@ -1041,12 +1131,7 @@ async fn handle_claude_messages(
                 beta: beta.as_deref(),
             }),
             user_agent: user_agent.as_deref(),
-            session_headers: ProxySessionHeaders {
-                session_id: session.as_deref(),
-                thread_id: None,
-                opencode_session: None,
-                client_identity: &[],
-            },
+            session_headers,
             live_request_id: Some(live_request_id.as_str()),
             // 「请求避震」对新旧两套同时生效（只在用户打开时起作用）。
             auto_retry: true,
@@ -1055,6 +1140,7 @@ async fn handle_claude_messages(
             client: Some(&*stream),
             queue_timeout: key_pool::LIMIT_QUEUE_TIMEOUT,
         },
+        cache_session.as_deref(),
     )
     .await;
     let outcome = match outcome {
@@ -1175,44 +1261,17 @@ async fn handle_claude_messages(
                         .filter(|s| s.has_replacements())
                         .map(|s| s.stream_restorer(true)),
                 };
-                let mut explicit_chat_zero = false;
-                // 转发层看到的失败原因（例如读流出错的原文），和转换器给客户端的那条分开记。
-                let mut upstream_failure = None;
-                let mut upstream_detail = None;
-                let delivery = {
-                    // 拓展的网关响应流中间件看到的是 Responses 事件，转换成客户端格式之前生效。
-                    let mut filtered = crate::launcher::ExtensionResponseSink::new(&mut sink, "/responses", Some(&responses_body)).await;
-                    if let Some(body) = response.buffered_body.take() {
-                        match filtered.send(&body).await {
-                            Ok(()) => filtered.finish().await,
-                            Err(error) => Err(error),
-                        }
-                    } else {
-                        let prefix = std::mem::take(&mut response.stream_prefix);
-                        let wire_api = response.wire_api;
-                        let (failure, detail, first_output_at_ms) =
-                            crate::launcher::forward_protocol_proxy_stream_with_live_request(
-                                &mut filtered,
-                                &prefix,
-                                response.take_response()?,
-                                wire_api,
-                                Some(&responses_body),
-                                session.as_deref(),
-                                Some(live_request_id.as_str()),
-                                &mut request_log,
-                            )
-                            .await?;
-                        upstream_failure = failure;
-                        upstream_detail = detail;
-                        explicit_chat_zero = filtered.is_unmodified()
-                            && wire_api == UpstreamWireApi::ChatCompletions
-                            && request_log.entry.usage.as_ref().is_some_and(|usage| usage.cached_tokens_known && usage.cached_tokens == 0);
-                        if let Some(first_output_at_ms) = first_output_at_ms {
-                            request_log.mark_first_token_at(first_output_at_ms);
-                        }
-                        filtered.finish().await
-                    }
-                };
+                // 与直连共用搜索编排和用量记录，在转换成客户端格式前应用响应中间件。
+                let mut filtered = crate::launcher::ExtensionResponseSink::new(&mut sink, "/responses", Some(&responses_body)).await;
+                let (upstream_failure, upstream_detail) = crate::launcher::forward_upstream_stream(
+                    &mut filtered, &mut response, Some(&responses_body), session_headers,
+                    session.as_deref(), false, &mut None, &mut request_log,
+                ).await?;
+                let explicit_chat_zero = filtered.is_unmodified()
+                    && response.wire_api == UpstreamWireApi::ChatCompletions
+                    && request_log.entry.usage.as_ref().is_some_and(|usage| usage.cached_tokens_known && usage.cached_tokens == 0);
+                let delivery = filtered.finish().await;
+                drop(filtered);
                 let tail = sink.converter.finish();
                 let converter_failure = sink.converter.failure().map(str::to_string);
                 if let Some(mut usage) = sink.converter.usage() {
@@ -1393,13 +1452,14 @@ async fn write_native(
     let mut observer = AnthropicSseObserver::default();
     let mut chunks = upstream.bytes_stream();
     let mut failure = None;
+    let idle_timeout = crate::launcher::upstream_stream_idle_timeout();
     use futures_util::StreamExt;
     while let Some(next) = tokio::select! {
         chunk = chunks.next() => chunk.map(|result| result.map_err(|error| error.without_url().to_string())),
-        _ = tokio::time::sleep(crate::launcher::UPSTREAM_STREAM_IDLE) => {
+        _ = tokio::time::sleep(idle_timeout) => {
             Some(Err(format!(
                 "上游响应流空闲超时（{} 秒没有任何数据），放弃这次转发",
-                crate::launcher::UPSTREAM_STREAM_IDLE.as_secs()
+                idle_timeout.as_secs()
             )))
         }
         // 客户端已经断开：别再等上游，否则这次请求的 future 挂住不结束，
@@ -1783,6 +1843,244 @@ mod tests {
     use super::*;
     use crate::gateway::store::{AgentBinding, GatewayGroup, GroupMember};
     use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn dsh_chat_cache_scopes_fallback_to_the_conversation_prefix() {
+        let dsh = ToolId::parse("dsh");
+        let chat = Dialect::Chat {
+            include_usage: false,
+        };
+        let key = |request: &Value| dsh_chat_cache_session(&dsh, &chat, |_| None, request, None);
+        let mut request = json!({"messages": [{"role":"system","content":"rules"}]});
+        assert_eq!(key(&request), None);
+        request["messages"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role":"user","content":"first task"}));
+        let first = key(&request).unwrap();
+        request["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","content":"ok"}),
+            json!({"role":"user","content":"follow up"}),
+        ]);
+        assert_eq!(key(&request).as_deref(), Some(first.as_str()));
+        request["messages"][1]["content"] = json!("different task");
+        assert_ne!(key(&request).unwrap(), first);
+        request["metadata"] = json!({"sessionId":"real-session"});
+        let session = key(&request).unwrap();
+        assert_eq!(session.len(), 36);
+        request["messages"][1]["content"] = json!("another task");
+        assert_eq!(key(&request).unwrap(), session);
+        request["metadata"]["sessionId"] = json!("other-session");
+        assert_ne!(key(&request).unwrap(), session);
+        assert_eq!(
+            dsh_chat_cache_session(&dsh, &Dialect::Anthropic, |_| None, &request, None),
+            None
+        );
+        assert_eq!(
+            dsh_chat_cache_session(&ToolId::parse("pi"), &chat, |_| None, &request, None),
+            None
+        );
+    }
+
+    async fn dsh_responses_gateway() -> (GatewaySettings, wiremock::MockServer) {
+        use crate::gateway::store::GatewayProvider;
+        use crate::settings::{RelayMode, RelayProfile, RelayProtocol};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+        let upstream = MockServer::start().await;
+        Mock::given(path("/v1/responses"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "id":"resp_1","object":"response","model":"m","status":"completed",
+                "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]
+            })))
+            .mount(&upstream)
+            .await;
+        let mut gateway = GatewaySettings::default();
+        gateway.providers.push(GatewayProvider::new(
+            RelayProfile {
+                id: "dsh-cache".into(),
+                relay_mode: RelayMode::PureApi,
+                protocol: RelayProtocol::Responses,
+                base_url: format!("{}/v1", upstream.uri()),
+                api_key: "mock".into(),
+                model_list: "m".into(),
+                ..Default::default()
+            },
+            "manual",
+        ));
+        gateway.bindings.insert(
+            "dsh".into(),
+            AgentBinding {
+                enabled: true,
+                model: "m".into(),
+                ..Default::default()
+            },
+        );
+        (gateway, upstream)
+    }
+
+    async fn send_dsh_chat(gateway: &GatewaySettings, header: &str, body: &Value) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut server, _) = listener.accept().await.unwrap();
+        handle_claude_messages(
+            &mut server,
+            gateway,
+            ToolId::parse("dsh"),
+            Dialect::Chat {
+                include_usage: false,
+            },
+            "POST",
+            "/gw/dsh/v1/chat/completions",
+            &format!("POST / HTTP/1.1\r\n{header}\r\n"),
+            &serde_json::to_vec(body).unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dsh_chat_cache_reaches_pure_api_responses() {
+        let (gateway, upstream) = dsh_responses_gateway().await;
+        for (header, key) in [
+            ("", None),
+            ("Session-Id: explicit", None),
+            ("Thread-Id: thread", Some("client-key")),
+        ] {
+            let mut body = json!({"model":"m","messages":[{"role":"user","content":"first task"}]});
+            if let Some(key) = key {
+                body["prompt_cache_key"] = json!(key);
+            }
+            send_dsh_chat(&gateway, header, &body).await;
+        }
+        let requests = upstream.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 3);
+        let first = requests[0].body_json::<Value>().unwrap();
+        let generated = first["prompt_cache_key"].as_str().unwrap();
+        assert_eq!(generated.len(), 36);
+        for (request, session, cache) in [
+            (&requests[0], generated, generated),
+            (&requests[1], "explicit", "explicit"),
+            (&requests[2], "thread", "client-key"),
+        ] {
+            assert_eq!(request.headers["session-id"], session);
+            assert_eq!(request.headers["thread-id"], session);
+            assert_eq!(
+                request.body_json::<Value>().unwrap()["prompt_cache_key"],
+                cache
+            );
+        }
+    }
+
+    const CUSTOMER: &str = "CUSTOMER-482731";
+
+    async fn redacted_dsh_gateway() -> (GatewaySettings, wiremock::MockServer) {
+        use crate::gateway::redaction::RedactionRule;
+
+        let (mut gateway, upstream) = dsh_responses_gateway().await;
+        gateway.redaction.enabled = true;
+        gateway.redaction.rules.push(RedactionRule {
+            id: "customer".into(),
+            name: "客户编号".into(),
+            pattern: CUSTOMER.into(),
+            is_regex: false,
+            enabled: true,
+        });
+        (gateway, upstream)
+    }
+
+    #[tokio::test]
+    async fn dsh_chat_cache_redacts_explicit_and_fallback_headers() {
+        let digest = dsh_cache_digest(CUSTOMER);
+        for name in [
+            "X-DSH-Session-Id", "thread-id", "session-id", "x-thread-id",
+            "x-claude-code-session-id", "session_id", "x-session-id",
+        ] {
+            let (gateway, upstream) = redacted_dsh_gateway().await;
+            let mut body = json!({
+                "model":"m",
+                "messages":[{"role":"user","content":CUSTOMER}]
+            });
+            // 回退头要在没有正文会话标识时才能被选中。
+            if name == "X-DSH-Session-Id" {
+                body["metadata"] = json!({"sessionId":CUSTOMER});
+            }
+            let header = format!("{name}: {CUSTOMER}");
+            send_dsh_chat(&gateway, &header, &body).await;
+            body["messages"].as_array_mut().unwrap().extend([
+                json!({"role":"assistant","content":"ok"}),
+                json!({"role":"user","content":"follow up"}),
+            ]);
+            send_dsh_chat(&gateway, &header, &body).await;
+            send_dsh_chat(&gateway, &format!("{name}: ordinary"), &body).await;
+            let requests = upstream.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 3);
+            for (request, expected) in requests.iter().zip([digest.as_str(), &digest, "ordinary"]) {
+                for value in request.headers.values() {
+                    assert!(!String::from_utf8_lossy(value.as_bytes()).contains(CUSTOMER), "{name}");
+                }
+                assert!(!String::from_utf8_lossy(&request.body).contains(CUSTOMER), "{name}");
+                assert_eq!(request.headers["session-id"], expected, "{name}");
+                assert_eq!(request.headers["thread-id"], expected, "{name}");
+                assert_eq!(request.body_json::<Value>().unwrap()["prompt_cache_key"], expected, "{name}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dsh_chat_cache_keeps_redacted_ids_out_of_upstream_headers_and_body() {
+        let (gateway, upstream) = redacted_dsh_gateway().await;
+        let mut body = json!({
+            "model":"m",
+            "metadata":{"sessionId":CUSTOMER},
+            "messages":[{"role":"user","content":"first task"}]
+        });
+        send_dsh_chat(&gateway, "", &body).await;
+        body["messages"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","content":"ok"}),
+            json!({"role":"user","content":"follow up"}),
+        ]);
+        send_dsh_chat(&gateway, "", &body).await;
+        body["prompt_cache_key"] = json!("client-key");
+        send_dsh_chat(&gateway, "", &body).await;
+        body["prompt_cache_key"] = json!(format!("client-{CUSTOMER}"));
+        send_dsh_chat(&gateway, "", &body).await;
+        // 没有其他会话标识时，客户端缓存键也可能被用作会话头。
+        body.as_object_mut().unwrap().remove("metadata");
+        send_dsh_chat(&gateway, "", &body).await;
+
+        let requests = upstream.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 5);
+        let session = requests[0].headers["session-id"].to_str().unwrap();
+        assert_eq!(session.len(), 36);
+        for request in &requests {
+            for value in request.headers.values() {
+                assert!(!String::from_utf8_lossy(value.as_bytes()).contains(CUSTOMER));
+            }
+            assert!(!String::from_utf8_lossy(&request.body).contains(CUSTOMER));
+        }
+        let keyed = requests[3].body_json::<Value>().unwrap();
+        let digest = keyed["prompt_cache_key"].as_str().unwrap();
+        assert_eq!(digest.len(), 36);
+        assert_ne!(digest, session);
+        for (request, session, cache) in [
+            (&requests[0], session, session),
+            (&requests[1], session, session),
+            (&requests[2], session, "client-key"),
+            (&requests[3], session, digest),
+            (&requests[4], digest, digest),
+        ] {
+            assert_eq!(request.headers["session-id"], session);
+            assert_eq!(request.headers["thread-id"], session);
+            assert_eq!(
+                request.body_json::<Value>().unwrap()["prompt_cache_key"],
+                cache
+            );
+        }
+    }
 
     async fn models_response(gateway: &GatewaySettings, agent: &ToolId, gemini: bool) -> Value {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

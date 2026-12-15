@@ -474,8 +474,7 @@ mod tests {
 
     #[test]
     fn devin_events_only_install_stop() {
-        // hook 命令里嵌着 default_app_state_dir()（读进程级环境变量）：并行的用例翻
-        // STATE_DIR_ENV / HOME 时会让两次 install 之间命令串变化，changed 误判为 true。
+        // 两次安装生成的命令都包含状态目录，不能让并行用例在中间切换它。
         let _guard = crate::paths::settings_path_test_guard();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
