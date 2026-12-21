@@ -6,13 +6,11 @@ import ts from "typescript";
 import { readAppSource } from "./app-source.test-helper.ts";
 import { createElement, Fragment } from "react";
 import { action, entry as poolEntry, find, gatewayData, gatewayUI, nodes as views, text as words } from "./gateway-ui.test-helper.ts";
-import * as agents from "./sidebar-agents.ts";
 import * as gateway from "./gateway-model.ts";
 import { runningInstancesForProfile } from "./multi-launch-model.ts";
 import { loginIdentityArgs } from "./native-auth-model.ts";
 import * as notice from "./notice-model.ts";
 import { resolveRouteAlias } from "./route-aliases.ts";
-import { resolveSkillAgentColumns } from "./skill-agent-batch.ts";
 import { installSwitchOnlyClicks } from "./switch-only.ts";
 import { TOUR_STEPS } from "./onboarding-model.ts";
 
@@ -94,13 +92,13 @@ test("主侧栏仅一条，各路由只选中所属入口，引导锚点唯一",
   const home = render("home");
   // Computer Use 的平台可见性和顺序由 settings-scope 覆盖。
   const nav = views(home).filter(({ props }) => props["data-nav"] && props["data-nav"] !== "computerUse");
-  assert.deepEqual(nav.map(({ props }) => props.title), ["首页", "总览", "MCP 与 Skills", "会话", "用量", "本地服务"]);
+  assert.deepEqual(nav.map(({ props }) => props.title), ["首页", "总览", "工具与提示词", "会话", "用量", "本地服务"]);
   nav.forEach(({ props }) => props.onClick());
   assert.deepEqual(calls, ["home", "hub", "context", "sessions", "gatewayUsage", "gateway"]);
   assert.deepEqual(routes.localServiceRoutes, ["gateway", "gatewayRouting"]);
-  assert.deepEqual(routes.managementNavigationRoutes, ["gatewayUsage", "sessions", "context", "skills", "computerUse"]);
+  assert.deepEqual(routes.managementNavigationRoutes, ["gatewayUsage", "sessions", "context", "skills", "prompts", "computerUse"]);
   assert.equal(routes.navAliasRoute.requestLog, "gatewayUsage");
-  for (const [key, pages] of Object.entries({ home: ["home"], hub: ["hub"], customize: ["context", "skills"],
+  for (const [key, pages] of Object.entries({ home: ["home"], hub: ["hub"], customize: ["context", "skills", "prompts"],
     usage: ["gatewayUsage", "requestLog"], localService: ["gateway", "gatewayRouting", "gatewaySettings"], sessions: ["sessions"], computerUse: ["computerUse"] })) {
     for (const route of pages) {
       const selected = views(render(route)).filter(({ props }) => props["aria-current"]);
@@ -146,7 +144,7 @@ test("当前 Agent 再点只折叠，切换后展开，收起列表不可聚焦�
     assert.equal(byClass(open, "cx-side-subitem").filter((item) => words(item) === "万物皆拓展").length, 1);
   }
   const tabs = api.mount(api.CustomizeTabs, { route: "skills", activeTool: "claude", onNavigate: noop })();
-  assert.deepEqual(views(tabs).filter(({ props }) => props.role === "tab").map(words), ["MCP", "Skills"]);
+  assert.deepEqual(views(tabs).filter(({ props }) => props.role === "tab").map(words), ["MCP", "Skills", "提示词"]);
   assert.equal(routes.visibleActiveTool("grok"), "codex");
   assert.ok(routes.hiddenSidebarTools.has("grok"));
   assert.match(entry.getText(), /!hiddenSidebarTools\.has\(tool\.id\)/);
@@ -495,12 +493,15 @@ test("直连供应商编辑使用弹窗，多开和连接列表保留在背景�
   for (const cmd of ["save_gateway_provider_extras", "save_gateway_provider_limits"]) assert.ok(nodes(detail, ts.isStringLiteral).some((node) => node.text === cmd));
 });
 
-test("Skills 分组与每行共用可见列，隐藏内置 Agent 不影响自动发现的扩展 Agent", () => {
+test("Skills 分组与每行共用管理面板的可见列，独立于侧栏隐藏设置", () => {
   const file = parse(readSource("./SkillsPage.tsx"));
   const page = component("SkillsPage", file);
-  const columns = evaluate(initial("agentColumns", page), { ...agents, resolveSkillAgentColumns, MCP_AGENTS: ["codex", "claude", "grok"],
-    hiddenAgents: ["claude"], showGrok: false, data: { agentSkillsDirs: { dsh: "test", grok: "test", claude: "test" } } });
-  assert.deepEqual(columns, ["codex", "dsh"]);
+  const hook = nodes(page, ts.isCallExpression).find((call) => call.expression.getText() === "useAgentColumns");
+  assert.ok(hook && ts.isVariableDeclaration(hook.parent));
+  assert.deepEqual(hook.arguments.slice(0, 3).map(arg => arg.getText()), ['"skills"', "managementAgents", "connected"]);
+  assert.match(hook.parent.name.getText(), /columns: agentColumns/);
+  assert.doesNotMatch(page.getText(), /hiddenSidebarAgents|filterVisibleMcpAgents/);
+  assert.ok(tags(page).some(tag => tag.tagName.getText() === "AgentColumnScroll"));
   assert.equal(prop("SkillRow", "agentColumns", page), "agentColumns");
   for (const [root, control] of [[page, "GroupAgentSelect"], [component("SkillRowView", file), "AgentToggle"]] as const) {
     const map = nodes(root, ts.isCallExpression).find((call) => call.expression.getText() === "agentColumns.map");
@@ -526,6 +527,7 @@ test("服务设置与请求避震由本地服务页共用，直连高级页不�
   assert.match(functionSource("SharedServiceSettings"), /helperMaxRequestBodyMib/);
   const retry = functionSource("RequestRetrySettings");
   assert.match(retry, /protocolProxyAutoRetryStatusCodes/);
+  assert.match(retry, /protocolProxyAutoRetryTotalWaitSeconds/);
   assert.match(retry, /request_max_retries \/ stream_max_retries/);
   assert.doesNotMatch(functionSource("ProxySettingsScreen"), /helperMaxRequestBodyMib|protocolProxyAutoRetryMaxAttempts/);
   assert.match(prop("RelayScreen", "advanced"), /<ProxySettingsScreen/);
@@ -577,7 +579,7 @@ test("齿轮打开通用；深链到日志或诊断只选中对应分类，其�
     assert.equal(evaluate(initial("settingsLogsShown"), { route: "home", settingsSections }), false);
   }
   for (const screen of ["GlobalSettingsScreen", "AboutScreen"]) assert.equal(prop(screen, "sections"), "settingsSections");
-  assert.match(entry.getText(), /if \(!settingsLogsShown\) return;\s*void refreshLogs\(true\);\s*void refreshDiagnostics\(true\)/);
+  assert.match(entry.getText(), /if \(!settingsLogsShown\) return;\s*void refreshLogs\(true\);\s*void refreshDiagnostics\("silent"\)/);
   assert.match(functionSource("AboutScreen"), /shown\("app-settings-logs"\) \? <div[^>]+id="app-settings-logs"/);
   assert.match(functionSource("GlobalSettingsScreen"), /shown\("app-settings-doctor"\) \? <ConfigDoctorPanel/);
 });
@@ -771,6 +773,24 @@ test("Codex 池开关不更改其他 Agent，保留账号重置券和就地测�
   assert.match(readSource("./CodexPoolEditHost.tsx"), /resetCredits=\{entry\.account === "chatgpt" \? <ResetCreditsRow/);
   assert.match(readSource("./ProviderFormDialog.tsx"), /subscriptionEditing \? resetCredits : null/);
   assert.match(entry.getText(), /"set_codex_login_identity", \{ kind: "account", accountRef \}/);
+});
+
+test("Windows 聚合不登录时提示原生 Computer Use 的复测方法，保留登录异常提示优先级（#3742）", () => {
+  const auth = component("NativeAuthControl", parse(readSource("./NativeAuthControls.tsx")));
+  const notice = (overrides: Props = {}) => evaluate(initial("notice", auth), {
+    pending: false, error: "", value: "none", state: { managed: true },
+    enhancementPlatform: "windows", CODEX_GATEWAY_RELAY_ID: managedId,
+    form: { relayProfilesEnabled: true, activeRelayId: managedId }, ...overrides,
+  })?.text;
+  assert.match(notice(), /Computer Use.*中转.*ChatGPT.*应用.*重启/);
+  for (const overrides of [
+    { enhancementPlatform: "macos" }, { enhancementPlatform: "linux" },
+    { form: { relayProfilesEnabled: true, activeRelayId: "direct" } },
+    { form: { relayProfilesEnabled: false, activeRelayId: managedId } },
+    { value: "account:ref" }, { value: "local" }, { pending: true },
+  ]) assert.doesNotMatch(notice(overrides), /Computer Use/);
+  assert.equal(notice({ state: { managed: true, drift: "登录状态不一致" } }), "登录状态不一致");
+  assert.equal(notice({ state: { managed: true, restartBlockedReason: "无法重启" } }), "无法重启");
 });
 
 test("虚拟账号与供应商登录区分，阻止不可用身份，应用选择只提交类型和引用", async () => {

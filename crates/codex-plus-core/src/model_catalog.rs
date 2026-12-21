@@ -63,6 +63,10 @@ pub async fn read_codex_model_catalog() -> Value {
             let catalog = if let Some(aggregate) = crate::aggregate_catalog::active_model_aggregation(&settings) {
                 crate::aggregate_catalog::catalog_summary(&home, &settings, &aggregate)
                     .unwrap_or_else(|_| relay_profile_model_catalog_value(&home, &profile))
+            } else if settings.relay_profiles_enabled
+                && let Some(native) = native_official_model_catalog(&home, &profile)
+            {
+                return model_catalog_with_prices(native, Some(&settings), &home);
             } else {
                 relay_profile_model_catalog_value(&home, &profile)
             };
@@ -155,6 +159,33 @@ fn live_gateway_model_catalog(home: &Path, profile: &RelayProfile) -> Option<Val
 
 /// 给目录里每个模型附上公开价格表的单价（`codex_plus_price`），前端模型选择器按它画价格条。
 /// 只读本地缓存的价格表，不阻塞路由；没有缓存时后台预热，本次不带价格。
+// 只有配置显式选中的独立 API 才能使官方额度提示与发送路径分离。
+// 目录可能是缓存、唯一候选或已停用的旧供应商，不能凭其 ID 推断实际路径。
+fn external_api_provider(text: &str) -> Option<String> {
+    let config = toml::from_str::<toml::Value>(text).ok()?;
+    let profile = match config.get("profile") {
+        Some(name) => Some(config.get("profiles")?.get(name.as_str()?)?.as_table()?),
+        None => None,
+    };
+    let id = profile.and_then(|p| p.get("model_provider"))
+        .or_else(|| config.get("model_provider"))?.as_str()?;
+    if id.trim().is_empty() || matches!(id.to_ascii_lowercase().as_str(),
+        "openai" | "codex_plus_managed" | "codex-plus-gateway") {
+        return None;
+    }
+    let provider = config.get("model_providers")?.get(id)?.as_table()?;
+    if provider.get("requires_openai_auth").is_some_and(|v| v.as_bool() != Some(false)) {
+        return None;
+    }
+    let url = reqwest::Url::parse(provider.get("base_url")?.as_str()?).ok()?;
+    let host = url.host_str()?.trim_end_matches('.');
+    if !matches!(url.scheme(), "http" | "https") || ["openai.com", "chatgpt.com"].iter()
+        .any(|domain| host == *domain || host.ends_with(&format!(".{domain}"))) {
+        return None;
+    }
+    Some(id.to_owned())
+}
+
 fn model_catalog_with_prices(mut catalog: Value, settings: Option<&BackendSettings>, home: &Path) -> Value {
     if catalog["model_provider"] == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
         && let Ok(gateway) = crate::gateway::store::GatewayStore::default().load()
@@ -166,6 +197,14 @@ fn model_catalog_with_prices(mut catalog: Value, settings: Option<&BackendSettin
                 .map(|provider| provider.relay.id)
                 .collect::<Vec<_>>()
         );
+    }
+    if let Some(settings) = settings.filter(|s| !s.relay_profiles_enabled)
+        && let Ok(text) = std::fs::read_to_string(home.join("config.toml"))
+        && let Some(provider) = external_api_provider(&text)
+        && !settings.relay_profiles.iter().any(|p| p.id == provider)
+    {
+        // 只向界面返回判断结果，不公开目标地址和认证配置。
+        catalog["externalApiProvider"] = json!(provider);
     }
     catalog["runtimeContext"] = runtime_context_value(home).unwrap_or_else(|error| {
         json!({ "status": "failed", "message": format!("{error:#}") })
@@ -244,6 +283,21 @@ fn runtime_context_value(home: &Path) -> anyhow::Result<Value> {
 #[cfg(test)]
 mod runtime_context_tests {
     use super::*;
+
+    #[test]
+    fn external_api_requires_explicit_active_non_official_endpoint() {
+        let block = "[model_providers.custom]\nbase_url='http://127.0.0.1:9111/v1'\n";
+        let selected = format!("model_provider='custom'\n{block}");
+        assert_eq!(external_api_provider(&selected).as_deref(), Some("custom"));
+        assert_eq!(external_api_provider(&format!("profile='x'\n[profiles.x]\n{selected}")).as_deref(), Some("custom"));
+        for config in [block.to_owned(), format!("profile='missing'\n{selected}"),
+             format!("{selected}requires_openai_auth=true"), selected.replace("custom", "openai"),
+             selected.replace("127.0.0.1", "api.openai.com"), selected.replace("127.0.0.1", "chatgpt.com."),
+             selected.replace("custom", "codex-plus-gateway"), format!("{selected}\n[bad"),
+             format!("profile='x'\n{selected}[profiles.x]\nmodel_provider='openai'")] {
+            assert_eq!(external_api_provider(&config), None);
+        }
+    }
 
     #[test]
     fn gateway_catalog_reads_live_models_instead_of_worker_snapshot() {
@@ -445,9 +499,13 @@ fn group_base_url(
         .unwrap_or_default()
 }
 
-/// 条目对应的上游模型名：聚合成员的 slug 是 `cpx-<成员>/<上游>`，剥掉成员前缀；
-/// 默认成员的 slug 本来就是裸名，`[1M]` 这类窗口后缀交给查价的候选名处理。
+/// 条目对应的上游模型名：聚合成员的 slug 是 `cpx-<成员>/<上游>`，Codex 非 ASCII 传输别名是
+/// `cpx-route-<hex>/<上游>`，分别剥掉前缀；默认成员的 slug 本来就是裸名，
+/// `[1M]` 这类窗口后缀交给查价的候选名处理。
 fn entry_upstream_model<'a>(slug: &'a str, group_id: &str) -> &'a str {
+    if let Some(upstream) = crate::gateway::route::strip_codex_transport_alias_prefix(slug) {
+        return upstream;
+    }
     if group_id.trim().is_empty() {
         return slug;
     }
@@ -494,6 +552,36 @@ fn warm_price_catalog() {
         let _ = crate::model_pricing::load_catalog(false).await;
         WARMING.store(false, std::sync::atomic::Ordering::SeqCst);
     });
+}
+
+/// 纯官方直连已经交回原生目录，不能再把导入时的旧模型通过白名单补回，
+/// 也不能从环境里的第三方 API 或管理器旧快照回退（#3734）。
+fn native_official_model_catalog(home: &Path, profile: &RelayProfile) -> Option<Value> {
+    if !crate::relay_config::uses_native_official_catalog(profile) {
+        return None;
+    }
+    // 用户额外添加的名称仍按 Patch 模式补进原生列表。系统默认导入只会复制
+    // 当时选中的那一个模型，不能仅凭该条目把已下架的模型重新展示出来。
+    let saved = crate::relay_config::relay_profile_model(profile);
+    if profile.model_list.split(['\r', '\n', ',']).map(str::trim)
+        .any(|name| !name.is_empty() && name != saved)
+    {
+        return None;
+    }
+    let (live, effective, _) = load_codex_config(&home.join("config.toml"));
+    if effective.contains_key("model_catalog_json") || effective.contains_key("model_provider") {
+        return None;
+    }
+    Some(json!({
+        "status": "not_applied",
+        "path": home.join("config.toml").to_string_lossy(),
+        "service_tier": service_tier_value(&effective),
+        "model": "", "effective_config_model": live.effective_model,
+        "model_provider": profile.id, "codex_model_provider": "",
+        "provider_name": profile.name, "default_model": "",
+        "models": [], "modelMetadata": {}, "sources": [],
+        "responses_api": responses_api_status("unknown", "", "")
+    }))
 }
 
 fn relay_profile_model_catalog_value(home: &Path, profile: &RelayProfile) -> Value {
@@ -653,13 +741,11 @@ fn model_ui_metadata_map(models: &[String]) -> Value {
 }
 
 fn model_ui_metadata_map_with_overrides(models: &[String], user_json: &str) -> Value {
-    let user: Value = serde_json::from_str(user_json).unwrap_or(Value::Null);
+    let user = crate::relay_config::parse_model_metadata_map(user_json).unwrap_or_default();
     let mut metadata = Map::new();
     for model in models {
         let slug = crate::model_suffix::parse_model_suffix(model).0;
-        let user_override = user.as_object().and_then(|entries| entries.iter()
-            .find(|(key, value)| value.is_object() && crate::model_suffix::parse_model_suffix(key).0.eq_ignore_ascii_case(&slug))
-            .map(|(_, value)| value));
+        let user_override = user.get(&slug.to_ascii_lowercase());
         if let Some(value) = crate::model_suffix::model_ui_metadata_with_override(model, user_override) {
             metadata.insert(model.clone(), value);
         }
@@ -1227,16 +1313,31 @@ async fn fetch_models_payload_from_source(
             (models, status, None)
         }
         Ok(Err(error)) => {
-            let (models, status) = failed_source(safe_source, error.to_string());
+            let (models, status) = failed_source(safe_source, error.without_url().to_string());
             (models, status, None)
         }
         Ok(Ok((status_code, body))) => {
-            let (models, status) = interpret_models_response(
+            let (models, mut status) = interpret_models_response(
                 status_code,
                 &body,
                 safe_source,
                 source.protocol,
             );
+            if let Some(message) = status["message"].as_str() {
+                // 有些上游在 401/403 中回显所用的 Key 或私有请求头，不能带到界面或日志里。
+                let mut safe = message.to_owned();
+                for secret in std::iter::once(source.api_key.as_str()).chain(
+                    source.headers.iter()
+                        .filter(|h| crate::gateway::provider_headers::is_secret(&h.key))
+                        .map(|h| h.value.as_str()),
+                ) {
+                    let secret = secret.trim();
+                    if !secret.is_empty() {
+                        safe = safe.replace(secret, "«已脱敏»");
+                    }
+                }
+                status["message"] = json!(crate::config_doctor::redact_secrets(&safe));
+            }
             let payload = if models.is_empty() {
                 None
             } else {
@@ -1257,7 +1358,7 @@ fn interpret_models_response(
     if !(200..300).contains(&status_code) {
         return failed_source(
             safe_source,
-            format!("HTTP {status_code}{}", upstream_error_detail(body)),
+            model_list_error(status_code, body),
         );
     }
     let Some(payload) = payload else {
@@ -1287,6 +1388,21 @@ fn interpret_models_response(
     safe_source["status"] = json!("ok");
     safe_source["models"] = json!(0);
     (Vec::new(), safe_source)
+}
+
+fn model_list_error(status: u16, body: &str) -> String {
+    let detail = upstream_error_detail(body);
+    let normalized = detail.to_ascii_lowercase();
+    let reason = match status {
+        402 | 403 | 429 if ["insufficient account balance", "insufficient balance",
+                            "insufficient_quota", "余额不足", "额度不足"]
+            .iter().any(|s| normalized.contains(s)) =>
+            "上游报告余额或额度不足，请检查该 Key 所属账户的余额和令牌额度。手动添加模型无法解除上游的额度限制。",
+        403 => "上游拒绝读取模型列表，请检查 Key 权限和该接口的访问限制。",
+        404 | 405 => "请核对 Base URL 和模型列表接口。如果上游只提供对话接口，可以手动输入模型名并按回车添加。",
+        _ => return format!("HTTP {status}{detail}"),
+    };
+    format!("HTTP {status}{detail}。{reason}")
 }
 
 fn failed_source(mut source: Value, message: String) -> (Vec<String>, Value) {
@@ -2017,6 +2133,51 @@ mod model_fetch_tests {
     use super::*;
 
     #[test]
+    fn native_official_directory_does_not_reinject_old_names() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join("config.toml"), "model = 'gpt-5.5'\n").unwrap();
+        let mut profile = RelayProfile {
+            model_list: "gpt-5.5".into(),
+            config_contents: "model = 'gpt-5.5'\n".into(),
+            ..RelayProfile::default()
+        };
+        let result = native_official_model_catalog(home.path(), &profile).unwrap();
+        assert_eq!(result["status"], "not_applied");
+        assert_eq!(result["models"], json!([]));
+        assert_eq!(result["effective_config_model"], "gpt-5.5");
+        assert_eq!(result["default_model"], "");
+        profile.model_windows = r#"{"gpt-5.5":"200000"}"#.into();
+        assert!(native_official_model_catalog(home.path(), &profile).is_none());
+        profile.model_windows.clear();
+        profile.model_list.push_str("\nextra-model");
+        assert!(native_official_model_catalog(home.path(), &profile).is_none());
+        profile.model_list.clear();
+        profile.official_mix_api_key = true;
+        assert!(native_official_model_catalog(home.path(), &profile).is_none());
+    }
+
+    #[test]
+    fn image_overrides_match_native_catalog_and_picker_even_for_slug_variants() {
+        let slug = "gpt-6.3-astra";
+        let raw = r#"{
+            "GPT-6.3-Astra": {"input_modalities":["text"]},
+            "gpt-6.3-astra[1M]": {"inputModalities":["text","image"], "supportsImageDetailOriginal":true}
+        }"#;
+        let base = json!({"models":[{"slug":slug,"input_modalities":["text"]}]}).to_string();
+        let overrides = crate::relay_config::parse_model_metadata_map(raw).unwrap();
+        let native: Value = serde_json::from_str(
+            &crate::relay_config::apply_model_metadata_overrides(&base, &overrides).unwrap(),
+        ).unwrap();
+        let model = &native["models"][0];
+        let picker = model_ui_metadata_map_with_overrides(&[slug.to_string()], raw);
+        assert_eq!(model["input_modalities"], json!(["text", "image"]));
+        assert_eq!(model["supports_image_detail_original"], true);
+        assert!(model.get("inputModalities").is_none());
+        assert_eq!(picker[slug]["inputModalities"], model["input_modalities"]);
+        assert_eq!(picker[slug]["supportsImageDetailOriginal"], true);
+    }
+
+    #[test]
     fn relay_profile_model_catalog_keeps_configured_default_after_model_list_sorting() {
         let profile = RelayProfile {
             model: "qwen3-coder".into(),
@@ -2244,6 +2405,17 @@ mod model_fetch_tests {
             message.contains("Header中未收到Authorization参数"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn model_list_failure_distinguishes_upstream_balance_permission_and_unsupported_endpoint() {
+        let (_, status) = interpret_models_response(403,
+            r#"{"error":{"message":"Insufficient account balance"}}"#, json!({}), None);
+        let message = status["message"].as_str().unwrap();
+        assert!(message.contains("HTTP 403") && message.contains("上游报告余额"));
+        assert!(!model_list_error(403, "not allowed").contains("余额"));
+        assert!(model_list_error(405, "").contains("手动输入模型名"));
+        assert_eq!(model_list_error(429, "rate limited"), "HTTP 429：rate limited");
     }
 
     #[test]
@@ -2604,5 +2776,10 @@ mod price_overlay_tests {
         );
         assert_eq!(entry_upstream_model("deepseek-chat", group), "deepseek-chat");
         assert_eq!(entry_upstream_model("cpx-other/x", ""), "cpx-other/x");
+        let transport = crate::gateway::route::codex_transport_model("catalog(本地分组)/gpt-6.3-astra");
+        assert_eq!(
+            entry_upstream_model(&transport, "catalog(本地分组)"),
+            "gpt-6.3-astra"
+        );
     }
 }

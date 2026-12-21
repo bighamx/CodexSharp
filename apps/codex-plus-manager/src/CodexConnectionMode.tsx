@@ -2,10 +2,13 @@
 // - 聚合（多选）：Codex 经 Codex # 本地服务，打开开关的供应商合在一起，模型都列进 Codex 的模型选择器，不用切换；
 // - 直连（单选）：Codex 直接连一家，关掉 Codex # 也能用（需协议转换的除外），换供应商点「使用」。
 // 两种模式共用同一份列表、同一套行样式与菜单；当前模式不支持的条目默认折叠收在列表下方一行，不丢失也不干扰选择。
-import { lazy, Suspense, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
+import { localProxyReasons } from "./relay-local-proxy";
 import { Cable, ChevronRight, Layers3, Loader2, Waypoints } from "lucide-react";
 import { Avatar, MemberStatusLabel, Switch, type Notify, type Run } from "./gateway-ui";
+import { ProviderBillingRefresh } from "./ProviderRowReadings";
 import { ProviderRowReadings, providerRowSubtitle } from "./ProviderRowReadings";
+import { GraceBadge, SubscriptionName } from "./SubscriptionExpiry";
 import {
   bindingFromDraft,
   draftFromBinding,
@@ -23,12 +26,15 @@ import { Menu, MenuItem, MenuSeparator } from "./ManagementPages";
 import { OwnerBadge } from "./ProviderOwner";
 import { credentialMenuLabel, hasCredentialSettings } from "./ProviderCredentials";
 import { CxBadge, CxBanner, CxCard, CxEmpty, CxLoading, CxRow, CxSection } from "./cx-layout";
-import { appConfirm } from "./app-dialog";
+import { appAlert, appConfirm } from "./app-dialog";
+import { showProviderFiles } from "./ProviderFilesField";
+import { canSharePoolProvider, copyProviderImportLink } from "./provider-import-link";
 import { confirmRemovePoolProviderMessage, confirmRemoveRelayProfile, gatewayProviderDeleteImpact, multiLaunchSupported, relayProfileConfigBrief, relayProfileModeLabel } from "./app-shared";
-import { duplicateRelayProfile, isAggregateRelayProfile, relayProviderView } from "./relay-profile-editing";
+import { duplicateRelayProfile, isAggregateRelayProfile } from "./relay-profile-editing";
 import type { Actions, BackendSettings, RelayProfile } from "./app-types";
 import { buildCodexUnifiedProviders, codexItemSupportsAggregate, codexItemSupportsDirect, poolProviderOn, type CodexUnifiedProvider } from "./codex-unified-providers";
 import { reorderProviderSlots } from "./provider-pool-layout";
+import { subscriptionResetPreview } from "./subscription-reset-order";
 import { SortableRows, type SortableRowProps } from "./SortableRows";
 import { invoke } from "@tauri-apps/api/core";
 import { t, tf } from "@/i18n";
@@ -179,6 +185,7 @@ export function CodexProviderList({
   onFormChange,
   onEditLinked,
   onSwitchProfile,
+  onDisconnectGateway,
   onSwitchChatgptDirect,
   onAdd,
   onShowOtherAgents,
@@ -206,6 +213,7 @@ export function CodexProviderList({
   onFormChange: (next: BackendSettings) => Promise<unknown> | void;
   /** 打开 Codex 直连供应商编辑页。 */
   onEditLinked: (relayId: string) => boolean;
+  onDisconnectGateway?: () => void;
   /** 直连模式下选择使用某家直连供应商。 */
   onSwitchProfile: (profileId: string) => void;
   /** 直连模式下选择使用某个 ChatGPT 账号（写入登录态 + 切到官方直连）。 */
@@ -222,12 +230,36 @@ export function CodexProviderList({
   const [editHostUsed, setEditHostUsed] = useState(false);
   // 底部「仅支持另一模式」的折叠状态。
   const [foldedOpen, setFoldedOpen] = useState(false);
+  const [legacyProxyIds, setLegacyProxyIds] = useState<Set<string>>(new Set());
+  const legacyIds = JSON.stringify(mode === "direct" ? profiles.map(p => p.id) : []);
+  useEffect(() => {
+    if (legacyIds === "[]") return;
+    let active = true;
+    void invoke<{ proxies?: Record<string, { configured: boolean }> }>("load_relay_proxies", { profileIds: JSON.parse(legacyIds) })
+      .then(reply => {
+        if (active) setLegacyProxyIds(new Set(Object.entries(reply.proxies ?? {}).filter(([, p]) => p.configured).map(([id]) => id)));
+      }).catch(() => { if (active) setLegacyProxyIds(new Set()); });
+    return () => { active = false; };
+  }, [legacyIds]);
 
   const unified = useMemo(
     () => buildCodexUnifiedProviders(profiles, entries, { activeOfficialExternalId }),
     [profiles, entries, activeOfficialExternalId],
   );
   const exclude = payload?.gateway.bindings?.codex?.poolExclude ?? [];
+  const resetPriority = payload?.gateway.bindings?.codex?.subscriptionResetPriority === true;
+  const showResetPriority = mode === "aggregate" && Boolean(payload) && (resetPriority
+    || entries.filter((entry) => entry.account === "chatgpt" && poolProviderOn(entry, exclude)).length > 1);
+  const [quotaTick, setQuotaTick] = useState(0);
+  useEffect(() => {
+    if (!showResetPriority || !resetPriority) return;
+    const timer = setInterval(() => setQuotaTick((value) => value + 1), 5_000);
+    return () => clearInterval(timer);
+  }, [showResetPriority, resetPriority]);
+  const resetPreview = useMemo(
+    () => showResetPriority && payload ? subscriptionResetPreview(payload, Date.now()) : null,
+    [showResetPriority, payload, quotaTick],
+  );
   // 列表顺序就是拖动排出来的顺序（聚合即本地服务尝试的顺序），不再按启用状态重排。
   const primaryItems = useMemo(() => {
     const items = unified.filter((item) => (mode === "aggregate" ? codexItemSupportsAggregate(item) : codexItemSupportsDirect(item)));
@@ -331,6 +363,25 @@ export function CodexProviderList({
         ? () => openPoolDialog({ kind: poolEditKind, id: entry.id, scope: "full" })
         : undefined;
 
+    const reasons = !folded && mode === "direct" && profile ? localProxyReasons(profile, legacyProxyIds.has(profile.id)) : [];
+    const reasonText = reasons.map(reason => t(reason)).join(" · ");
+    const reasonHint = reasonText ? tf("直连仍需本地转发：{0}。这不是聚合网关残留。", [reasonText]) : "";
+    const poolActions = mode === "aggregate" && !folded && entry ? (
+      <>
+        {showProviderFiles(entry) ? (
+          <MenuItem onClick={() => openPoolDialog({ kind: "files", id: entry.id })}>Files API</MenuItem>
+        ) : null}
+        {canSharePoolProvider(entry) ? (
+          <MenuItem
+            disabled={busy !== null}
+            onClick={() => void copyProviderImportLink(entry, notify)}
+            title={t("复制 codexplusplus:// 一键导入链接（API Key 已替换为占位符，不含真实密钥）")}
+          >
+            {t("复制导入链接")}
+          </MenuItem>
+        ) : null}
+      </>
+    ) : null;
     const status = entry && enabled ? memberStatus(payload, entry.id) : null;
     const detail = entry && (entry.account || !entry.linkedCodexRelay || entry.baseUrl.trim())
       ? providerRowSubtitle(entry, payload)
@@ -362,22 +413,24 @@ export function CodexProviderList({
           <>
             {!enabled && (mode === "aggregate" || !isChatgptAccount) ? <CxBadge>{t("已停用")}</CxBadge> : null}
             {folded ? <CxBadge>{mode === "direct" ? t("仅聚合") : t("仅直连")}</CxBadge> : null}
-            {!folded && mode === "direct" && profile && relayProviderView(profile) !== "direct" ? (
-              <CxBadge title={t("这一家需要 Codex # 转发或转换协议，关掉 Codex # 后无法直连")}>{t("需 Codex #")}</CxBadge>
+            {reasons.length > 0 ? (
+              <CxBadge title={reasonHint}>{t("需 Codex #")}</CxBadge>
             ) : null}
             {entry ? <OwnerBadge entry={entry} page="codex" /> : null}
+            {isChatgptAccount && entry ? <GraceBadge entry={entry} /> : null}
             {status && (status.state !== "idle" || hasHealthIssue) ? <CxBadge tone={status.state === "busy" ? "ok" : status.state === "answered" ? "neutral" : "warn"}><MemberStatusLabel status={status} /></CxBadge> : null}
           </>
         )}
         aside={<ProviderRowReadings entry={entry} profile={profile} />}
-        detail={detail}
+        detail={[reasonText, detail].filter(Boolean).join(" · ")}
         icon={<Avatar baseUrl={item.baseUrl} name={item.name} size="sm" />}
         key={item.key}
         muted={muted}
         onClick={onRowClick}
-        title={maskAccountName(item.name)}
+        title={isChatgptAccount && entry ? <SubscriptionName entry={entry} name={item.name} /> : maskAccountName(item.name)}
         {...sortProps}
       >
+        {!entry?.account && enabled ? <ProviderBillingRefresh entry={entry} profile={profile} /> : null}
         {isChatgptAccount && entry ? (
           <button
             className="cx-secondary"
@@ -451,6 +504,10 @@ export function CodexProviderList({
           {profile ? (
             <>
               <MenuItem onClick={() => { onEditLinked(profile.id); }}>{t("编辑")}</MenuItem>
+              {reasonHint ? (
+                <MenuItem onClick={() => void appAlert(reasonHint, { title: t("需 Codex #") })}>{t("为什么需要 Codex #？")}</MenuItem>
+              ) : null}
+              {poolActions}
               {entry && hasCredentialSettings(entry) ? (
                 <MenuItem onClick={() => { setCredentialsUsed(true); setCredentialsId(entry.id); }}>{credentialMenuLabel(entry)}</MenuItem>
               ) : null}
@@ -502,6 +559,7 @@ export function CodexProviderList({
               <MenuItem onClick={() => openPoolDialog({ kind: poolEditKind, id: entry.id, scope: "full" })}>
                 {t("编辑")}
               </MenuItem>
+              {poolActions}
               {hasCredentialSettings(entry) ? (
                 <MenuItem onClick={() => { setCredentialsUsed(true); setCredentialsId(entry.id); }}>{credentialMenuLabel(entry)}</MenuItem>
               ) : null}
@@ -541,6 +599,7 @@ export function CodexProviderList({
       {editHostUsed ? (
         <Suspense fallback={null}>
           <PoolProviderEditHost
+            codexFiles
             busy={busy}
             dialog={poolDialog}
             onClose={() => setPoolDialog(null)}
@@ -551,7 +610,53 @@ export function CodexProviderList({
         </Suspense>
       ) : null}
       {takenOverByGateway && mode === "direct" ? (
-        <CxBanner title={t("当前仍处于聚合模式，点击下方某家「使用」即可切回直连")} tone="info" />
+        <CxBanner title={t("当前仍处于聚合模式，点击下方某家「使用」即可切回直连")} tone="info">
+          {onDisconnectGateway ? (
+            <button className="cx-secondary" disabled={switching || busy !== null} onClick={() => onDisconnectGateway()} type="button">
+              {t("预览断开并还原")}
+            </button>
+          ) : null}
+        </CxBanner>
+      ) : null}
+      {mode === "aggregate" && entries.some((entry) => entry.account === "chatgpt") ? (
+        <CxCard>
+          <CxRow title={t("官方 GPT 上下文")} detail={t("含自动聚合，重启 Codex 生效。实际窗口上限取决于上游。")}>
+            <div className="mg-segmented" role="group" aria-label={t("官方 GPT 上下文")}>
+              {([
+                [0, t("默认"), t("恢复各模型原设置")],
+                [240000, "240K", t("272K 窗口，240K 压缩")],
+                [500000, "500K", t("500K 窗口，450K 压缩")],
+                [1100000, "1.1M", t("1.1M 窗口，990K 压缩")],
+              ] as const).map(([preset, label, hint]) => {
+                const active = (payload?.gateway.bindings?.codex?.officialContextPreset ?? 0) === preset;
+                return (
+                  <button key={preset} type="button" aria-pressed={active} title={hint}
+                    disabled={!payload || busy !== null || active}
+                    onClick={() => void run("contextPreset", "save_gateway_context_preset", { preset }, t("切换上下文"), true)}
+                  >{label}</button>
+                );
+              })}
+            </div>
+          </CxRow>
+        </CxCard>
+      ) : null}
+      {showResetPriority ? (
+        <CxCard>
+          <CxRow
+            title={t("新会话优先使用 5h 最早重置的官方订阅")}
+            detail={resetPreview
+              ? tf("{0} 的预计订阅顺序为 {1}", [resetPreview.model, resetPreview.entries.map((entry) => maskAccountName(entry.name)).join(" → ")])
+              : t("适用于按顺序尝试且有至少两个可用官方订阅的自动组")}
+            tooltip={t("同一会话尽量沿用已回答的上游。指定供应商、自定义组和其他调度模式沿用原规则。下方列表保留手动顺序。")}
+          >
+            <Switch
+              label={t("官方订阅按 5h 重置时间自动排序")}
+              on={resetPriority}
+              pending={busy !== null}
+              onToggle={() => void run("subscriptionResetPriority", "save_gateway_subscription_reset_priority", { enabled: !resetPriority }, t("保存订阅排序"), true)}
+            />
+          </CxRow>
+        </CxCard>
       ) : null}
       <CxCard>
         {primaryItems.length ? (

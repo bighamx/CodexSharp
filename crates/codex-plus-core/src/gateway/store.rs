@@ -640,6 +640,8 @@ pub enum GroupSticky {
     Cache,
     /// 整个会话固定：会话里一直先试上次回答的成员，除非它答不了。
     Session,
+    /// 按原到期时间恢复未过期的会话，临时顶替不续期。仅显式启用时写入。
+    SessionPersistent,
     /// 不固定：每个请求按模式重新排。
     Off,
 }
@@ -663,6 +665,9 @@ fn default_weight() -> u32 {
 #[serde(rename_all = "camelCase")]
 pub struct GatewayGroup {
     pub id: String,
+    /// 仅在 agentGroups 的源组上保存。目标 Agent 按自己的绑定展开，不复制组或供应商（#3711）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_with: Vec<String>,
     pub name: String,
     /// 停用后保留配置，但不再出现在模型列表或参与路由。
     #[serde(default, skip_serializing_if = "is_false")]
@@ -690,12 +695,17 @@ pub struct GatewayGroup {
 }
 
 impl GatewayGroup {
+    pub(crate) fn conflicts_with(&self, other: &Self) -> bool {
+        self.id.eq_ignore_ascii_case(&other.id)
+            || self.name.trim().to_lowercase() == other.name.trim().to_lowercase()
+    }
+
     pub fn model_id(&self) -> String {
         format!("{GROUP_MODEL_PREFIX}{}", self.id)
     }
 }
 
-/// 自动组上用户改过的设置。成员仍由供应商池生成，只保存自定义顺序。
+/// 自动组上用户改过的设置。成员仍由供应商池生成，只保存自定义顺序与权重。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AutoGroupSettings {
@@ -712,6 +722,9 @@ pub struct AutoGroupSettings {
     pub pick: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub member_order: Vec<String>,
+    /// 各成员（键为供应商 id）的自定义权重；未记录或为 1 时使用默认权重 1。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub member_weights: BTreeMap<String, u32>,
     /// 不认识的字段原样保留。
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -790,7 +803,7 @@ impl DefaultModelSelection {
     }
 }
 
-/// 两个记忆阶段各自保存选择类型。供应商短名可被复用，删除后保留失效记录。
+/// 记忆阶段和 Claude 本机分类器各自保存选择类型。供应商短名可被复用，删除后保留失效记录。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum MemoryTarget {
@@ -811,6 +824,9 @@ pub enum MemoryTarget {
 pub struct AgentBinding {
     #[serde(default)]
     pub enabled: bool,
+    /// 自动模型只在官方订阅之间优先使用 5h 最早重置的账号。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub subscription_reset_priority: bool,
     /// 主模型：写进 Agent 配置的默认模型，也是未知模型的改写目标。
     /// 为空时用池里第一个供应商的默认模型。
     #[serde(default)]
@@ -871,6 +887,14 @@ pub struct AgentBinding {
     /// 非 claude-* 模型名时 Claude Code 默认不发 effort，打开后强制启用。
     #[serde(default)]
     pub claude_enable_effort: bool,
+    /// 将当前绑定实际暴露的模型追加到 Claude Code 的 /model 菜单。
+    #[serde(default)]
+    pub claude_model_picker: bool,
+    /// Claude Code 本机分类器的可选目标。独立于 Codex 审批模型，不代替上游返回安全判定。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub claude_auto_mode_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_auto_mode_target: Option<MemoryTarget>,
     /// 这个 Agent 不使用的池内供应商（「挑选」里取消勾选的）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pool_exclude: Vec<String>,
@@ -891,6 +915,7 @@ impl Default for AgentBinding {
     fn default() -> Self {
         Self {
             enabled: false,
+            subscription_reset_priority: false,
             model: String::new(),
             default_model_selection: None,
             model_selections: Vec::new(),
@@ -908,6 +933,9 @@ impl Default for AgentBinding {
             memory_consolidation_target: None,
             context_window: None,
             claude_enable_effort: false,
+            claude_model_picker: false,
+            claude_auto_mode_model: String::new(),
+            claude_auto_mode_target: None,
             pool_exclude: Vec::new(),
             auto_join_providers: true,
             token: String::new(),
@@ -1124,6 +1152,9 @@ pub struct GatewaySettings {
     /// `off` 是关闭，其余是 `<供应商 id>/<模型>`。不放在 [`AgentBinding`] 里：界面保存绑定时整份替换。
     #[serde(default, deserialize_with = "lenient", skip_serializing_if = "BTreeMap::is_empty")]
     pub image_models: BTreeMap<String, String>,
+    /// Codex 原生生图没有 MCP 条目，单独保存开关，停用时仍保留指定模型。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub codex_image_disabled: bool,
     /// 生图结果只给链接时原样转发、不下载成图片数据的 Agent（默认都转，见 [`Self::inline_image_urls_for`]）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub image_keep_urls: Vec<String>,
@@ -1141,6 +1172,9 @@ pub struct GatewaySettings {
     /// 描述里加继承指引）；打开后按请求里的模型发送，不改写也不注入指引。
     #[serde(default, skip_serializing_if = "is_false")]
     pub subagent_model_follow_request: bool,
+    /// 仅在按请求模型发送时，裸模型优先选明确指定的父回合供应商（#3743）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub subagent_prefer_parent_provider: bool,
     /// 敏感数据脱敏与还原配置（#3181）：默认关闭。
     #[serde(
         default,
@@ -1150,6 +1184,27 @@ pub struct GatewaySettings {
     /// 原生子智能体与显式使用 Codex # Gateway 的 Codex CLI 协作角色路由；默认关闭。
     #[serde(default, skip_serializing_if = "is_default_multi_agent_routing")]
     pub multi_agent_routing: MultiAgentRouting,
+    /// 请求报文抓包与重放开关（默认关闭，仅存内存环形缓冲区，重启清空）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub body_capture: bool,
+    /// 动态路由（规则路由与可选意图分类）：默认关闭。
+    #[serde(
+        default,
+        skip_serializing_if = "crate::gateway::dynamic_route::DynamicRoutingSettings::is_default"
+    )]
+    pub dynamic_routing: crate::gateway::dynamic_route::DynamicRoutingSettings,
+    /// 工具输出省 Token 压缩（保守白名单，默认关闭）。
+    #[serde(
+        default,
+        skip_serializing_if = "crate::gateway::tool_compress::ToolOutputCompressionSettings::is_default"
+    )]
+    pub tool_output_compression: crate::gateway::tool_compress::ToolOutputCompressionSettings,
+    /// OpenTelemetry OTLP/HTTP JSON 指标与追踪导出（默认关闭）。
+    #[serde(
+        default,
+        skip_serializing_if = "crate::gateway::otlp::OtlpSettings::is_default"
+    )]
+    pub otlp: crate::gateway::otlp::OtlpSettings,
     /// 旧版的全局生图模型，读的时候迁移给 Codex（见 [`read_store`]），之后不再写。
     #[serde(default, skip_serializing)]
     pub image_model: String,
@@ -1197,12 +1252,18 @@ impl Default for GatewaySettings {
             auto_groups: BTreeMap::new(),
             favorite_models: Vec::new(),
             image_models: BTreeMap::new(),
+            codex_image_disabled: false,
             image_keep_urls: Vec::new(),
             image_config: crate::gateway::images::ImageGenerationConfig::default(),
             hide_own_models: Vec::new(),
             subagent_model_follow_request: false,
+            subagent_prefer_parent_provider: false,
             redaction: crate::gateway::redaction::RedactionSettings::default(),
             multi_agent_routing: MultiAgentRouting::default(),
+            body_capture: false,
+            dynamic_routing: crate::gateway::dynamic_route::DynamicRoutingSettings::default(),
+            tool_output_compression: crate::gateway::tool_compress::ToolOutputCompressionSettings::default(),
+            otlp: crate::gateway::otlp::OtlpSettings::default(),
             image_model: String::new(),
             app_version: String::new(),
             extra: Map::new(),
@@ -1233,18 +1294,33 @@ impl GatewaySettings {
         }
     }
 
-    /// 某个 Agent 的路由组：单独配置过就是它自己的，否则沿用共用的那份（#2972）。
-    pub fn groups_for(&self, agent: &str) -> &[GatewayGroup] {
+    /// 只从源 Agent 的独立配置读取显式共享的组，不能把接收到的组再次转发。
+    pub fn incoming_groups<'a>(&'a self, agent: &'a str) -> impl Iterator<Item = (&'a str, &'a GatewayGroup)> {
+        let agent = group_owner(agent);
+        self.agent_groups.iter().flat_map(move |(owner, groups)| {
+            groups.iter()
+                .filter(move |group| owner != agent && group.shared_with.iter().any(|id| id == agent))
+                .map(move |group| (owner.as_str(), group))
+        })
+    }
+
+    /// 某个 Agent 的有效路由组：自己的（或旧版共用的）加上明确共享给它的组。
+    pub fn groups_for(&self, agent: &str) -> std::borrow::Cow<'_, [GatewayGroup]> {
         let agent = group_owner(agent);
         if let Some(scope) = &self.group_scope
             && scope.agent == agent
         {
-            return &self.groups;
+            return std::borrow::Cow::Borrowed(&self.groups);
         }
-        self.agent_groups
-            .get(agent)
-            .map(Vec::as_slice)
-            .unwrap_or_else(|| self.shared_groups())
+        let own = self.agent_groups.get(agent).map(Vec::as_slice).unwrap_or_else(|| self.shared_groups());
+        let mut groups = std::borrow::Cow::Borrowed(own);
+        for (_, group) in self.incoming_groups(agent) {
+            // 正常保存时拒绝冲突。外部修改或旧版本写回有冲突时也不覆盖专属组。
+            if !groups.iter().any(|other| other.conflicts_with(group)) {
+                groups.to_mut().push(group.clone());
+            }
+        }
+        groups
     }
 
     /// 这个 Agent 有没有单独配置过路由组（没有时沿用共用的那份）。
@@ -1252,15 +1328,18 @@ impl GatewaySettings {
         self.agent_groups.contains_key(group_owner(agent))
     }
 
+    fn needs_group_scope(&self, name: &str) -> bool {
+        match &self.group_scope {
+            Some(scope) => scope.agent != name,
+            None => self.agent_groups.contains_key(name) || self.incoming_groups(name).next().is_some(),
+        }
+    }
+
     /// 换成某个 Agent 的视角：`groups` 换成它的路由组（[`Self::groups_for`]），路由、模型列表、
     /// 模型目录都按这一份算。只读：不能存回 gateway.json。没单独配置过、也没换过视角时原样借用，不复制。
     pub fn for_agent(&self, agent: &ToolId) -> std::borrow::Cow<'_, GatewaySettings> {
         let name = group_owner(agent.as_str());
-        let unchanged = match &self.group_scope {
-            Some(scope) => scope.agent == name,
-            None => !self.agent_groups.contains_key(name),
-        };
-        if unchanged {
+        if !self.needs_group_scope(name) {
             std::borrow::Cow::Borrowed(self)
         } else {
             std::borrow::Cow::Owned(self.clone().into_agent_scope(agent))
@@ -1270,20 +1349,15 @@ impl GatewaySettings {
     /// 同 [`Self::for_agent`]，拿走所有权、不复制（每个请求现读的设置用它）。
     pub fn into_agent_scope(mut self, agent: &ToolId) -> GatewaySettings {
         let name = group_owner(agent.as_str());
-        match &self.group_scope {
-            Some(scope) if scope.agent == name => return self,
-            None if !self.agent_groups.contains_key(name) => return self,
-            _ => {}
+        if !self.needs_group_scope(name) {
+            return self;
         }
+        let groups = self.groups_for(name).into_owned();
         let shared = match self.group_scope.take() {
             Some(scope) => scope.shared,
             None => std::mem::take(&mut self.groups),
         };
-        self.groups = self
-            .agent_groups
-            .get(name)
-            .cloned()
-            .unwrap_or_else(|| shared.clone());
+        self.groups = groups;
         self.group_scope = Some(GroupScope {
             agent: name.to_string(),
             shared,
@@ -1350,6 +1424,9 @@ impl GatewaySettings {
 
     /// 某个 Agent 的生图模型设置（空串是自动）。
     pub fn image_model_for(&self, agent: &ToolId) -> &str {
+        if *agent == ToolId::Codex && self.codex_image_disabled {
+            return super::images::IMAGE_OFF;
+        }
         self.image_models
             .get(agent.as_str())
             .map(String::as_str)
@@ -1588,6 +1665,10 @@ impl GatewayStore {
     /// 文件还不存在时不为此新建（没用过本地服务的不多出一个文件），引用照样现算。
     pub fn load(&self) -> anyhow::Result<GatewaySettings> {
         let (settings, report) = read_store(&self.path)?;
+        if self.path == Self::default_path() {
+            crate::gateway::capture::set_enabled(settings.body_capture);
+            crate::gateway::otlp::configure(&settings.otlp);
+        }
         if report.changed
             && self.path.is_file()
             && let Some(guard) = self.try_lock()
@@ -1597,15 +1678,34 @@ impl GatewayStore {
                 write_store(&self.path, &fresh)?;
                 forget_removed(&report);
             }
+            if self.path == Self::default_path() {
+                crate::gateway::capture::set_enabled(fresh.body_capture);
+                crate::gateway::otlp::configure(&fresh.otlp);
+            }
             drop(guard);
             return Ok(fresh);
         }
         Ok(settings)
     }
 
+    /// 只修改 Codex 的自动组排序偏好，不改变接入状态或共享池的持久顺序。
+    pub fn set_subscription_reset_priority(&self, enabled: bool) -> anyhow::Result<()> {
+        self.update(|gateway| {
+            let codex = gateway.bindings.entry(ToolId::Codex.as_str().to_string()).or_default();
+            codex.subscription_reset_priority = enabled;
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     pub fn save(&self, settings: &GatewaySettings) -> anyhow::Result<()> {
         let _guard = self.lock();
-        write_store(&self.path, settings)
+        let res = write_store(&self.path, settings);
+        if res.is_ok() && self.path == Self::default_path() {
+            crate::gateway::capture::set_enabled(settings.body_capture);
+            crate::gateway::otlp::configure(&settings.otlp);
+        }
+        res
     }
 
     /// 带锁的读-改-写：同一进程里对同一个文件的 `update` 依次进行，后台任务（检查模型、
@@ -1644,6 +1744,10 @@ impl GatewayStore {
         if settings != before || report.changed {
             write_store(&self.path, &settings)?;
             forget_removed(&report);
+        }
+        if self.path == Self::default_path() {
+            crate::gateway::capture::set_enabled(settings.body_capture);
+            crate::gateway::otlp::configure(&settings.otlp);
         }
         Ok((settings, value))
     }
@@ -1852,6 +1956,8 @@ fn write_store(path: &Path, settings: &GatewaySettings) -> anyhow::Result<()> {
     if !existed {
         set_private(path)?;
     }
+    // 只维护已经启用过的绑定库，写配置成功后再清除失效成员。清理错误不能阻断设置保存。
+    super::route::sticky_store::prune(path, &settings);
     Ok(())
 }
 
@@ -1961,14 +2067,14 @@ where
 }
 
 #[cfg(unix)]
-fn set_private(path: &Path) -> anyhow::Result<()> {
+pub(super) fn set_private(path: &Path) -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(0o600))
         .with_context(|| format!("无法设置权限 {}", path.display()))
 }
 
 #[cfg(not(unix))]
-fn set_private(_path: &Path) -> anyhow::Result<()> {
+pub(super) fn set_private(_path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
@@ -2036,6 +2142,18 @@ mod tests {
     }
 
     #[test]
+    fn codex_image_switch_preserves_target_and_does_not_disable_other_agents() {
+        let mut settings = GatewaySettings::default();
+        settings.image_models.insert("codex".into(), "a/model".into());
+        settings.codex_image_disabled = true;
+        let mut saved: GatewaySettings = serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();
+        assert_eq!(saved.image_model_for(&ToolId::Codex), "off");
+        assert_eq!(saved.image_model_for(&ToolId::Grok), "");
+        saved.codex_image_disabled = false;
+        assert_eq!(saved.image_model_for(&ToolId::Codex), "a/model");
+    }
+
+    #[test]
     fn array_shaped_top_level_image_models_does_not_break_parse() {
         // 历史上出现过顶层 imageModels 被写成数组（值是模型名列表）的坏文件：
         // 读侧期望 BTreeMap<String,String>，serde 报 "invalid type: sequence,
@@ -2100,6 +2218,30 @@ mod tests {
         let loaded = store.load().unwrap();
         assert_eq!(loaded.bindings, settings.bindings);
         assert!(loaded.any_enabled());
+    }
+
+    #[test]
+    fn subscription_reset_priority_round_trips_only_on_codex_binding() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = GatewayStore::at(temp.path().join("gateway.json"));
+        let mut settings = GatewaySettings::default();
+        let codex = settings.bindings.entry("codex".into()).or_default();
+        codex.model = "reset-model".into();
+        codex.pool_exclude.push("excluded".into());
+        settings.bindings.entry("claude".into()).or_default().enabled = true;
+        store.save(&settings).unwrap();
+        assert!(!store.load().unwrap().bindings["codex"].subscription_reset_priority);
+        for enabled in [true, false] {
+            store.set_subscription_reset_priority(enabled).unwrap();
+            let loaded = store.load().unwrap();
+            settings.bindings.get_mut("codex").unwrap().subscription_reset_priority = enabled;
+            assert_eq!(loaded.bindings, settings.bindings);
+            let payload = serde_json::to_value(&loaded).unwrap();
+            assert_eq!(
+                payload.pointer("/bindings/codex/subscriptionResetPriority").and_then(Value::as_bool),
+                enabled.then_some(true),
+            );
+        }
     }
 
     #[test]
@@ -2289,7 +2431,13 @@ mod tests {
             "默认值不落键：{text}"
         );
         std::fs::write(&store.path, r#"{"subagentModelFollowRequest":true}"#).unwrap();
-        assert!(store.load().unwrap().subagent_model_follow_request);
+        assert!(!text.contains("subagentPreferParentProvider"));
+        let mut gateway = store.load().unwrap();
+        assert!(gateway.subagent_model_follow_request);
+        assert!(!gateway.subagent_prefer_parent_provider);
+        gateway.subagent_prefer_parent_provider = true;
+        store.save(&gateway).unwrap();
+        assert!(store.load().unwrap().subagent_prefer_parent_provider);
     }
 
     /// #3150：旧文件的组没有 imageInputModel，读成跟随默认；没设时不落键，设了能原样读回。

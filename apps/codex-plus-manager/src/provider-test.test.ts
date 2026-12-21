@@ -35,6 +35,10 @@ test("供应商测试：耗时与协议的显示", () => {
 
 test("供应商测试：按失败分类给排查提示，认证失败时说明用的是哪个 Key", () => {
   assert.deepEqual(probeHints(result({ ok: true })), []);
+  assert.deepEqual(probeHints(result({ ok: true, cooldownSeconds: 0 })), []);
+  const [cooldown] = probeHints(result({ ok: true, cooldownSeconds: 42 }));
+  assert.match(cooldown.text, /本地服务.*冷却/);
+  assert.deepEqual(cooldown.args, ["42"]);
   const auth = probeHints(result({ category: "auth", httpStatus: 401, keyName: "备用", keyTail: "BBBB" }));
   assert.match(auth[0].text, /Key 无效/);
   assert.deepEqual(auth[1], { text: "本次用的是 Key「{0}」（末 4 位 {1}）。", args: ["备用", "BBBB"] });
@@ -62,7 +66,7 @@ test("供应商测试：详情底栏有测试按钮，Key 列表每个 Key 可�
   assert.match(keys, /aria-label=\{tf\("测试 Key \{0\}", \[key\.masked\]\)\}/);
   assert.match(keys, /onClick=\{\(\) => onTest\(key\.id\)\}/, "按标识测，不碰 Key 原文");
   const dialog = read("./ProviderTestDialog.tsx");
-  assert.match(dialog, /invoke<ProbeResponse>\("test_gateway_provider", \{ id: entry\.id, model, keyId: key \|\| null \}\)/);
+  assert.match(dialog, /invoke<ProbeResponse>\("test_gateway_provider", \{\s*id: entry\.id, model, keyId: key \|\| null, accountId: accountId \|\| null, audio: canTestAudio && audio,/);
   assert.match(dialog, /invoke\("cancel_gateway_provider_test"\)/);
   assert.match(dialog, /if \(current !== seq\.current\) return;/, "取消或关掉后回来的旧结果不显示");
   // 命令已注册。

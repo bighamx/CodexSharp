@@ -4,21 +4,24 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { AlertTriangle, ArrowRightLeft, Check, CheckCircle2, ChevronDown, ChevronRight, Copy, FolderOpen, Loader2, Play, RefreshCw, Square, Trash2, X } from "lucide-react";
 import { appConfirm } from "./app-dialog";
 import { TopbarActions } from "./TopbarActions";
+import { AgentDiscussion } from "./AgentDiscussion";
 import { AppSelect } from "./AppSelect";
 import { Switch } from "./gateway-ui";
 import { CxBadge, CxBanner, CxCard, CxRow, CxSection } from "./cx-layout";
+import { AutoApproveSession } from "./agent-collaboration-auto-approve";
 import { agentQueueState, DEFAULT_MAX_CONCURRENT_TASKS_LIMIT, normalizeConcurrency } from "./agent-collaboration-queue";
 import { groupDisplayName, groupsForAgent, type GatewayResult } from "./gateway-model";
 import { publishGatewayPayload, useGatewayPayload } from "./gateway-store";
-import { getLanguage, t, tf } from "./i18n";
+import { intlLocale, t, tf } from "./i18n";
 import { errorText } from "./lib/utils";
 import { usePolling } from "./use-polling";
+import { isWindowVisible } from "./window-visibility";
 import "./AgentCollaborationPage.css";
 
 // maxConcurrentTasks：同一 Agent 最多同时运行的任务数（1–4，默认 1），超出时排队（#2800）。
 type AgentRole = "coordinator" | "worker" | "reviewer";
 type Agent = { id: string; name: string; executable: string; enabled: boolean; model: string; reuseSavedAuth: boolean; maxConcurrentTasks: number };
-type CollaborationConfig = { enabled: boolean; defaultAgentId: string; agents: Agent[]; maxRuntimeMinutes: number };
+type CollaborationConfig = { enabled: boolean; defaultAgentId: string; roleAgents?: Partial<Record<AgentRole, string>>; agents: Agent[]; maxRuntimeMinutes: number };
 const defaultMaxRuntimeMinutes = 10;
 const maxRuntimeMinutesLimit = 240;
 type Integration = { status: "connected" | "not_connected" | "conflict"; message: string; home?: string; configPath?: string };
@@ -47,6 +50,7 @@ type TaskRecord = {
   cancelRequested: boolean;
   progress: string;
   role?: AgentRole | null;
+  roleMapped?: boolean;
   modelGroup?: string | null;
   requiresApproval?: boolean;
 };
@@ -74,11 +78,21 @@ const defaultConfig = (): CollaborationConfig => ({
   maxRuntimeMinutes: defaultMaxRuntimeMinutes,
 });
 const statusLabels: Record<TaskStatus, string> = {
-  awaiting_approval: "待批准", queued: "排队中", running: "执行中", completed: "已完成", failed: "失败", cancelled: "已取消", interrupted: "已中断",
+  get awaiting_approval() { return t("待批准"); },
+  get queued() { return t("排队中"); },
+  get running() { return t("执行中"); },
+  get completed() { return t("已完成"); },
+  get failed() { return t("失败"); },
+  get cancelled() { return t("已取消"); },
+  get interrupted() { return t("已中断"); },
 };
-const statusLabel = (status: TaskStatus) => statusLabels[status] ? t(statusLabels[status]) : status;
+const statusLabel = (status: TaskStatus) => statusLabels[status] ?? status;
 const unfinished = (task: TaskRecord) => task.status === "awaiting_approval" || task.status === "queued" || task.status === "running";
-const roleLabels: Record<AgentRole, string> = { coordinator: "协调者", worker: "执行者", reviewer: "审查者" };
+const roleLabels: Record<AgentRole, string> = {
+  get coordinator() { return t("协调者"); },
+  get worker() { return t("执行者"); },
+  get reviewer() { return t("审查者"); },
+};
 const absolutePath = (value: string) => /^(?:\/|[a-zA-Z]:[\\/]|\\\\)/.test(value.trim());
 const runtimeReady = (runtime?: CodexRuntime | null) => runtime?.status === "ready"
   && runtime.reloadSucceeded === true && runtime.toolsReady === true && runtime.cacheRefreshed === true;
@@ -91,13 +105,14 @@ const copyConfig = (config: CollaborationConfig): CollaborationConfig => ({
   agents: config.agents.map((agent) => ({ ...agent, model: agent.model || "", reuseSavedAuth: agent.reuseSavedAuth === true, maxConcurrentTasks: normalizeConcurrency(agent.maxConcurrentTasks) })),
 });
 const formatTime = (value: number) => Number.isFinite(value) && value > 0
-  ? new Date(value).toLocaleString(getLanguage() === "en" ? "en-US" : "zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false })
+  ? new Date(value).toLocaleString(intlLocale(), { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false })
   : "—";
 
 export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: string } = {}) {
   // 只用来把模型组 id 显示成组名：读侧栏共用的网关数据，不另起快速轮询（60 秒只是兜底）。
   const payload = useGatewayPayload(60_000);
   /** 子 Agent 列表里展开的那一个（空 = 全部收起）。 */
+  const [discussion, setDiscussion] = useState(false);
   const [openAgentId, setOpenAgentId] = useState("");
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [runtime, setRuntime] = useState<CodexRuntime | null>(null);
@@ -108,6 +123,7 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
   const [dirty, setDirty] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [busy, setBusy] = useState("");
+  const [autoApprove, setAutoApprove] = useState<"off" | "starting" | "on">("off");
   const [readError, setReadError] = useState("");
   const [actionError, setActionError] = useState("");
   const [notice, setNotice] = useState("");
@@ -134,9 +150,17 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
   const busyRef = useRef(false);
   const dirtyRef = useRef(false);
   const mcpInFlight = useRef(false);
+  const approval = useRef<AutoApproveSession | null>(null);
+  const stopAutoApprove = useCallback(() => {
+    if (!approval.current) return;
+    approval.current = null;
+    setAutoApprove("off");
+    setNotice("");
+  }, []);
 
   const applySnapshot = useCallback((next: Snapshot, saved = false) => {
     const normalized = { ...next, config: copyConfig(next.config) };
+    if (approval.current && !approval.current.matches(normalized.config, dirtyRef.current)) stopAutoApprove();
     setSnapshot(normalized);
     // 普通快照不触发运行时检查，也不能抹掉用户最近一次显式刷新的结果。
     if (saved) setRuntime(null);
@@ -151,7 +175,7 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
       ? current : [...next.tasks].sort((a, b) => b.createdAtMs - a.createdAtMs)[0]?.id ?? "");
     const deletableSet = new Set(next.tasks.filter((task) => !unfinished(task)).map((task) => task.id));
     setCheckedIds((current) => current.filter((id) => deletableSet.has(id)));
-  }, []);
+  }, [stopAutoApprove]);
 
   const refresh = useCallback(async () => {
     if (!mounted.current || readInFlight.current || busyRef.current) return;
@@ -182,6 +206,7 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
     mcpInFlight.current = false;
     void refresh();
     return () => {
+      approval.current = null;
       mounted.current = false;
       lifecycle.current += 1;
       requestSequence.current += 1;
@@ -191,13 +216,14 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
   const hasUnfinishedTasks = snapshot?.tasks.some(unfinished) ?? false;
   const hasRunnableTasks = snapshot?.tasks.some((task) => task.status === "queued" || task.status === "running") ?? false;
   const hasApprovalPending = snapshot?.tasks.some((task) => task.status === "awaiting_approval") ?? false;
+  const autoApproveActive = autoApprove === "on";
   useEffect(() => {
     if (hasUnfinishedTasks) setDebugOpen(true);
   }, [hasUnfinishedTasks]);
   // 空闲时也接收其他 MCP 客户端提交的任务，发现活跃任务后缩短刷新间隔；窗口不可见时暂停，重新可见时补一轮。
-  usePolling(refresh, hasUnfinishedTasks ? 2000 : 10000, { immediate: false });
+  usePolling(refresh, hasUnfinishedTasks || autoApproveActive ? 2000 : 10000, { immediate: false });
 
-  const mutate = async (action: string, payload: unknown, onSuccess?: (next: Snapshot) => void): Promise<boolean> => {
+  const mutate = async (action: string, payload: unknown, onSuccess?: (next: Snapshot) => void, session?: AutoApproveSession): Promise<boolean> => {
     if (!mounted.current || busyRef.current) return false;
     busyRef.current = true;
     const epoch = lifecycle.current;
@@ -211,12 +237,14 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
     try {
       const next = await invoke<Snapshot>("agent_collaboration_request", { action, payload });
       if (!mounted.current || lifecycle.current !== epoch || sequence !== requestSequence.current) return false;
+      if (session && session !== approval.current) return false;
       applySnapshot(next, action === "save_config");
       setReadError("");
-      onSuccess?.(next);
+      // 应用快照时如果发现配置变化，会关闭本轮自动批准。
+      if (!session || session === approval.current) onSuccess?.(next);
       return true;
     } catch (error) {
-      if (mounted.current && lifecycle.current === epoch) {
+      if (mounted.current && lifecycle.current === epoch && (!session || session === approval.current)) {
         setActionError(errorText(error));
         if (refreshesCodex) setRuntime({ status: "error", message: errorText(error), reloadSucceeded: false, toolsReady: false, toolCount: 0, threadVerified: false, cacheRefreshed: false });
       }
@@ -229,11 +257,15 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
     }
   };
 
-  const editConfig = (next: CollaborationConfig) => {
+  const markConfigDirty = () => {
+    stopAutoApprove();
     dirtyRef.current = true;
     setDirty(true);
-    setDraft(next);
     setNotice("");
+  };
+  const editConfig = (next: CollaborationConfig) => {
+    markConfigDirty();
+    setDraft(next);
   };
   useEffect(() => { setRuntimeText(String(draft.maxRuntimeMinutes)); }, [draft.maxRuntimeMinutes]);
   const parsedRuntimeMinutes = (text: string) => {
@@ -246,27 +278,45 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
     setRuntimeText(text);
     const value = parsedRuntimeMinutes(text);
     if (value === null) {
-      dirtyRef.current = true;
-      setDirty(true);
-      setNotice("");
+      markConfigDirty();
       return;
     }
     if (value !== draft.maxRuntimeMinutes) editConfig({ ...draft, maxRuntimeMinutes: value });
   };
   const editAgent = (id: string, patch: Partial<Agent>, save = false) => {
-    editConfig({ ...draft, agents: draft.agents.map((agent) => agent.id === id ? { ...agent, ...patch } : agent) });
+    const roleAgents = patch.enabled === false
+      ? Object.fromEntries(Object.entries(draft.roleAgents ?? {}).filter(([, target]) => target !== id))
+      : draft.roleAgents;
+    editConfig({ ...draft, roleAgents, agents: draft.agents.map((agent) => agent.id === id ? { ...agent, ...patch } : agent) });
     if (save) requestSave();
+  };
+  const setRoleAgent = (role: AgentRole, id: string) => {
+    const roleAgents = { ...draft.roleAgents };
+    if (id) roleAgents[role] = id;
+    else delete roleAgents[role];
+    editConfig({ ...draft, roleAgents });
+    requestSave();
+  };
+  const toggleAgent = async (agent: Agent) => {
+    if (agent.enabled && Object.values(draft.roleAgents ?? {}).includes(agent.id)) {
+      if (!(await appConfirm(tf("停用 {0} 会同时清除指向它的角色映射。继续吗？", [agent.name]), {
+        title: t("停用执行器"), confirmText: t("停用"),
+      }))) return;
+    }
+    if (!agent.enabled) setOpenAgentId(agent.id);
+    editAgent(agent.id, { enabled: !agent.enabled }, true);
   };
   const roleRouting = payload?.gateway.multiAgentRouting ?? {
     enabled: false, routeCodexCliTasks: false, coordinatorGroup: "", workerGroup: "", reviewerGroup: "",
   };
   const roleGroupOptions = [
-    { value: "", label: "未设置" },
+    { value: "", label: t("未设置") },
     ...groupsForAgent(payload, "codex").filter((group) => !group.disabled)
       .map((group) => ({ value: group.id, label: group.name || group.id })),
   ];
   const saveRoleRouting = async (routing: typeof roleRouting) => {
     if (!payload || routingBusy) return;
+    stopAutoApprove();
     setRoutingBusy(true);
     setActionError("");
     setNotice("");
@@ -311,9 +361,41 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
   const tasks = [...(snapshot?.tasks ?? [])].sort((a, b) => b.createdAtMs - a.createdAtMs);
   const selected = tasks.find((task) => task.id === selectedId);
   const continuation = tasks.find((task) => task.id === continueTaskId);
+  const canStartAutoApprove = snapshot?.config.enabled && draft.enabled && !dirty && !busy && !routingBusy;
+  const toggleAutoApprove = async () => {
+    if (approval.current) {
+      stopAutoApprove();
+      setNotice(t("已关闭自动批准。"));
+      return;
+    }
+    if (!canStartAutoApprove || !snapshot || dirtyRef.current || busyRef.current) return;
+    const session = new AutoApproveSession(snapshot.config);
+    approval.current = session;
+    setAutoApprove("starting");
+    // 与写操作串行，淘汰点击前已在途的轮询。基线读取失败时保持关闭。
+    const ok = await mutate("snapshot", {}, (next) => {
+      session.initialize(next.tasks);
+      setAutoApprove("on");
+      setNotice(t("已开启自动批准。已有待批准任务仍需手动处理。"));
+    }, session);
+    if (!ok && approval.current === session) stopAutoApprove();
+  };
+  useEffect(() => {
+    const session = approval.current;
+    // 隐藏时轮询会暂停，已经发出的快照或批准请求仍可能返回。恢复可见后再按新快照领取。
+    if (!session || !autoApproveActive || busy || busyRef.current || !snapshot || !isWindowVisible()) return;
+    const id = session.takeNext(snapshot, dirtyRef.current);
+    if (!id) return;
+    void mutate("approve", { id }, () => setNotice(t("已自动批准任务，正在排队启动。")), session);
+    // mutate 每次渲染都是新函数，这里只由活动状态、快照或忙碌状态变化触发。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoApproveActive, snapshot, busy]);
   const enabledAgents = snapshot?.config.agents.filter((agent) => agent.enabled) ?? [];
-  const targetId = continuation?.agentId ?? (enabledAgents.some((agent) => agent.id === agentId) ? agentId
-    : enabledAgents.find((agent) => agent.id === snapshot?.config.defaultAgentId)?.id ?? enabledAgents[0]?.id ?? "");
+  const byRole = !continuation && agentId === "byRole";
+  const mappedId = snapshot?.config.roleAgents?.[taskRole];
+  const manualId = agentId || enabledAgents.find((agent) => agent.id === snapshot?.config.defaultAgentId)?.id || enabledAgents[0]?.id || "";
+  const targetId = continuation?.agentId ?? (byRole ? mappedId ?? "" : manualId);
+  const submitting = busy === "submit" || busy === "submit_by_role";
   const targetAgent = enabledAgents.find((agent) => agent.id === targetId);
   const targetUnavailable = snapshot?.availability?.find((item) => item.id === targetId)?.available === false;
   // 同一 Agent 运行中的任务未达并发上限时直接启动，达到上限时排队、任一结束后按提交顺序启动；
@@ -329,6 +411,9 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
   const sameCwdRunning = targetCwd.trim() ? tasks.filter((task) => task.status === "running" && trimmedCwd(task.cwd) === trimmedCwd(targetCwd)).length : 0;
   const formDisabledReason = !snapshot ? t("正在读取协作配置。")
     : !snapshot.config.enabled ? t("请先启用外部子 Agent 并保存设置。")
+    : byRole && dirty ? t("请先保存角色执行器设置。")
+    : byRole && !mappedId ? t("该角色未配置执行器，请先配置或手动选择。")
+    : targetId && !targetAgent ? t("所选执行器未启用，请重新选择。")
     : !targetAgent ? t("请先启用至少一个 CLI 并保存配置。")
     : targetUnavailable ? t("目标 CLI 的可执行文件不可用，请检查路径并保存。")
     : targetQueue.full ? tf("此 Agent 的排队任务已达上限（{0} 个），请等待前面的任务结束或取消部分排队任务。", [targetQueue.limit])
@@ -376,13 +461,13 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
     if (!absolutePath(targetCwd)) { setActionError(t("请填写工作目录的绝对路径。")); return; }
     if (!prompt.trim()) { setActionError(t("请填写要交给 Agent 的任务。")); return; }
     const previousIds = new Set(tasks.map((task) => task.id));
-    void mutate("submit", {
+    void mutate(byRole ? "submit_by_role" : "submit", {
       agentId: targetId,
       prompt: prompt.trim(),
       cwd: targetCwd.trim(),
       role: taskRole,
       ...(targetAgent?.id === "codex" && roleRouting.routeCodexCliTasks && taskModelGroup ? { modelGroup: taskModelGroup } : {}),
-      requiresApproval: false,
+      requiresApproval: byRole,
       ...(continuation ? { continueTaskId: continuation.id } : {}),
     }, (next) => {
       const created = [...next.tasks].sort((a, b) => b.createdAtMs - a.createdAtMs).find((task) => !previousIds.has(task.id));
@@ -390,7 +475,7 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
       setPrompt("");
       setContinueTaskId("");
       setCwd(targetCwd);
-      setNotice(targetQueue.willQueue ? t("任务已提交并进入排队，前面的任务结束后自动启动。") : t("任务已提交，可在下方查看执行状态。"));
+      setNotice(byRole ? t("任务已提交，等待批准。") : targetQueue.willQueue ? t("任务已提交并进入排队，前面的任务结束后自动启动。") : t("任务已提交，可在下方查看执行状态。"));
     });
   };
   const continueTask = (task: TaskRecord) => {
@@ -437,7 +522,8 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
   const integrationStatus = snapshot?.integration?.status;
   const runtimeTitle = runtimeRefreshing ? t("正在刷新 Codex 工具…") : runtimeSucceeded ? t("Codex 工具已刷新") : runtime?.status === "unavailable" ? t("暂未连接到 Codex 运行时") : runtime?.status === "error" ? t("工具刷新失败") : runtime?.toolsReady ? t("子 Agent 工具已就绪，列表待确认") : runtime ? t("工具刷新尚未完成") : t("尚未检查运行中的 Codex 工具");
   const runtimeTone = runtimeRefreshing ? "neutral" : runtimeSucceeded ? "ok" : runtime?.status === "error" ? "danger" : runtime ? "warn" : "neutral";
-  const defaultUnavailable = draft.enabled && !draft.agents.some((agent) => agent.id === draft.defaultAgentId && agent.enabled);
+  const draftEnabledAgents = draft.agents.filter((agent) => agent.enabled);
+  const defaultUnavailable = draft.enabled && !draftEnabledAgents.some((agent) => agent.id === draft.defaultAgentId);
   const banner = readError ? tf("读取协作状态失败：{0}", [readError]) : actionError ? tf("操作失败：{0}", [actionError]) : "";
 
   // 参照 Cursor 设置页：一排示例提示（胶囊）→ 常规设置一张卡 → 每个子 Agent 一张卡 → 接入 Codex 一张卡 → 调试与任务记录（收起）。
@@ -448,7 +534,17 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
         <RefreshCw size={14} className={refreshing ? "agent-collaboration-spin" : ""} />{refreshing ? t("刷新中…") : t("刷新")}
       </button>
     </TopbarActions>
-    <div className="agent-collaboration-content" aria-busy={!snapshot && refreshing}>
+    <div className="mg-segmented collaboration-mode" role="group" aria-label={t("协作方式")}>
+      <button type="button" aria-pressed={!discussion} data-active={!discussion} onClick={() => setDiscussion(false)}>
+        {t("委派任务")}{hasUnfinishedTasks ? ` · ${t("执行中")}` : ""}
+      </button>
+      <button type="button" aria-pressed={discussion} data-active={discussion} onClick={() => { stopAutoApprove(); setDiscussion(true); }}>{t("多模型讨论")}</button>
+    </div>
+    {/* 两个面板保持挂载，切换时不丢任务草稿或已经收到的回答。 */}
+    <div className="agent-collaboration-content" hidden={!discussion}>
+      <AgentDiscussion models={payload?.agents.find(agent => agent.agent === "codex" && agent.enabled)?.models ?? []} />
+    </div>
+    <div className="agent-collaboration-content" hidden={discussion} aria-busy={!snapshot && refreshing}>
       <div className="agent-collaboration-examples cx-collab-examples" aria-label={t("在 Codex 对话中的用法")}
         title={`${t("在 Codex 对话里调用外部子 Agent，结果由 Codex 在原对话中汇总。")}\n${t("外部 CLI 子 Agent，不接管已经打开的桌面会话。")}`}>
         <span>{t("“让 DeepSeek 实现这个功能”")}</span><span>{t("“让 Claude Code 审核这次改动”")}</span><span>{t("“交给默认子 Agent 调查这个报错”")}</span>
@@ -478,37 +574,74 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
               <span>{t("分钟")}</span>
             </label>
           </CxRow>
+          <CxRow
+            badges={autoApprove !== "off" ? <CxBadge tone="warn">{autoApproveActive ? t("仅本页有效") : t("正在读取任务…")}</CxBadge> : null}
+            detail={t("默认关闭。仅自动批准开启后新到的任务，已有任务仍需手动处理。修改协作设置或离开委派任务页会关闭此开关。")}
+            title={t("自动批准后续任务")}
+            tooltip={t("适用于所有客户端的委派任务。跳过逐条检查后，任务可能修改文件并消耗模型额度。关闭开关不会撤回已发出的批准请求。")}
+          >
+            <Switch
+              disabled={autoApprove === "off" && !canStartAutoApprove}
+              label={t("自动批准后续任务")}
+              on={autoApprove !== "off"}
+              onToggle={toggleAutoApprove}
+            />
+          </CxRow>
         </CxCard>
       </CxSection>
 
-      <CxSection title="模型分工">
+      <CxSection title={t("按角色选择执行器")}>
+        <CxCard>
+          {(Object.keys(roleLabels) as AgentRole[]).map((role) => {
+            const id = draft.roleAgents?.[role] ?? "";
+            const unavailable = id && (!draftEnabledAgents.some((agent) => agent.id === id)
+              || snapshot?.availability?.find((item) => item.id === id)?.available === false);
+            return <CxRow key={role} title={roleLabels[role]}
+              badges={unavailable ? <CxBadge tone="warn">{t("执行器不可用")}</CxBadge> : null}>
+              <AppSelect
+                ariaLabel={tf("{0}执行器", [roleLabels[role]])}
+                className="cx-set-select"
+                disabled={!snapshot || busy === "save_config" || (!draftEnabledAgents.length && !id)}
+                onChange={(next) => setRoleAgent(role, next)}
+                options={[{ value: "", label: t("未设置") }, ...draftEnabledAgents.map((agent) => ({ value: agent.id, label: agent.name }))]}
+                placeholder={id}
+                size="sm"
+                value={id}
+              />
+            </CxRow>;
+          })}
+          <p className="agent-collaboration-hint">{t("未点名的委派按指定角色选择已启用的 CLI，未设置的角色沿用默认子 Agent。点名和手动选择优先，按角色选择的任务需批准后才会启动。")}</p>
+        </CxCard>
+      </CxSection>
+
+      <CxSection title={t("模型分工")}>
         <CxCard>
           <CxRow
-            detail="为 Codex Desktop 注册协调、执行和审查 agent_type；新建的原生子 agent 按角色组路由。"
-            title="启用角色模型路由"
+            detail={t("为 Codex Desktop 注册协调、执行和审查 agent_type；新建的原生子 agent 按角色组路由。")}
+            title={t("启用角色模型路由")}
           >
             <Switch
               disabled={!payload || routingBusy}
-              label="启用角色模型路由"
+              label={t("启用角色模型路由")}
               on={roleRouting.enabled}
               onToggle={() => void saveRoleRouting({ ...roleRouting, enabled: !roleRouting.enabled })}
             />
           </CxRow>
           <CxRow
-            detail="只影响经 Codex # 委派工具启动的 Codex CLI 任务；按下方角色组选择模型。"
-            title="Codex CLI 子任务经 Gateway 路由"
+            detail={t("只影响经 Codex # 委派工具启动的 Codex CLI 任务；按下方角色组选择模型。")}
+            title={t("Codex CLI 子任务经 Gateway 路由")}
           >
             <Switch
               disabled={!payload || routingBusy}
-              label="Codex CLI 子任务经 Gateway 路由"
+              label={t("Codex CLI 子任务经 Gateway 路由")}
               on={roleRouting.routeCodexCliTasks}
               onToggle={() => void saveRoleRouting({ ...roleRouting, routeCodexCliTasks: !roleRouting.routeCodexCliTasks })}
             />
           </CxRow>
           {([
-            ["coordinatorGroup", "协调者模型组", "协调与综合任务；主对话仍尊重当前会话显式选择。"],
-            ["workerGroup", "执行者模型组", "常规实现和明确的执行任务。"],
-            ["reviewerGroup", "审查者模型组", "代码审查、安全审计和高风险变更复核。"],
+            ["coordinatorGroup", t("协调者模型组"), t("协调与综合任务；主对话仍尊重当前会话显式选择。")],
+            ["workerGroup", t("执行者模型组"), t("常规实现和明确的执行任务。")],
+            ["reviewerGroup", t("审查者模型组"), t("代码审查、安全审计和高风险变更复核。")],
           ] as const).map(([key, title, detail]) => (
             <CxRow key={key} detail={detail} title={title}>
               <AppSelect
@@ -522,12 +655,12 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
               />
             </CxRow>
           ))}
-          <p className="agent-collaboration-hint">启用前需给三种角色都选有效模型组并接入 Codex Gateway。保存后重启 Codex Desktop；未标角色的旧子线程沿用父回合模型。</p>
+          <p className="agent-collaboration-hint">{t("启用前需给三种角色都选有效模型组并接入 Codex Gateway。保存后重启 Codex Desktop；未标角色的旧子线程沿用父回合模型。")}</p>
         </CxCard>
       </CxSection>
 
       {/* 所有子 Agent 在一张卡里，一行一个：开关就地启用；点行展开它的路径、模型和并发（只有启用的能展开，一次展开一个）。 */}
-      <CxSection count={draft.agents.filter((agent) => agent.enabled).length} title={<span title={t("选择可调用的 CLI 与默认模型。CLI 路径留空时自动查找已安装的程序。路径检测只确认 CLI 文件存在，登录状态在执行任务时验证。")}>{t("子 Agent")}</span>}>
+      <CxSection count={draftEnabledAgents.length} title={<span title={t("选择可调用的 CLI 与默认模型。CLI 路径留空时自动查找已安装的程序。路径检测只确认 CLI 文件存在，登录状态在执行任务时验证。")}>{t("子 Agent")}</span>}>
         <CxCard className="cx-collab-agents">
         {draft.agents.map((agent) => {
           const savedAgent = snapshot?.config.agents.find((item) => item.id === agent.id);
@@ -546,7 +679,7 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
               onClick={agent.enabled ? () => setOpenAgentId(expanded ? "" : agent.id) : undefined}
               title={agent.name}
             >
-              <Switch disabled={!snapshot || busy === "save_config"} label={tf("启用 {0}", [agent.name])} on={agent.enabled} onToggle={() => { if (!agent.enabled) setOpenAgentId(agent.id); editAgent(agent.id, { enabled: !agent.enabled }, true); }} />
+              <Switch disabled={!snapshot || busy === "save_config"} label={tf("启用 {0}", [agent.name])} on={agent.enabled} onToggle={() => void toggleAgent(agent)} />
               {agent.enabled ? (
                 <button
                   aria-expanded={expanded}
@@ -676,23 +809,28 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
           : t("发送调试任务、查看任务结果")}</summary><div className="agent-collaboration-debug-body">
       <section className="agent-collaboration-section" aria-labelledby="agent-collaboration-create-title">
         <div className="agent-collaboration-section-head"><div><h2 id="agent-collaboration-create-title">{continuation ? t("继续调试对话") : t("发送调试任务")}</h2><p>{t("任务可以访问所选工作目录，请先完成目标 CLI 的登录。")}</p></div></div>
-        {continuation && <div className="agent-collaboration-continuation"><div><strong>{tf("续聊 {0} 的任务", [agentName(continuation.agentId)])}</strong><span>{continuation.prompt}</span><small>{tf("任务 {0} · 沿用原会话与工作目录", [continuation.id])}</small></div><button type="button" className="cx-secondary" disabled={busy === "submit"} onClick={() => { setContinueTaskId(""); setPrompt(""); }}>{t("返回新任务")}</button></div>}
+        {continuation && <div className="agent-collaboration-continuation"><div><strong>{tf("续聊 {0} 的任务", [agentName(continuation.agentId)])}</strong><span>{continuation.prompt}</span><small>{tf("任务 {0} · 沿用原会话与工作目录", [continuation.id])}</small></div><button type="button" className="cx-secondary" disabled={submitting} onClick={() => { setContinueTaskId(""); setPrompt(""); }}>{t("返回新任务")}</button></div>}
         <form className="agent-collaboration-form" onSubmit={submitTask}>
           <div className="agent-collaboration-form-row">
             <div className="mg-field"><span>{t("执行 Agent")}</span><AppSelect
               ariaLabel={t("执行 Agent")}
-              disabled={Boolean(continuation) || busy === "submit" || !enabledAgents.length}
+              disabled={Boolean(continuation) || submitting || !enabledAgents.length}
               id="agent-collaboration-target"
               onChange={(next) => setAgentId(next)}
-              options={continuation ? [{ value: continuation.agentId, label: agentName(continuation.agentId) }] : enabledAgents.map((agent) => ({ value: agent.id, label: agent.name }))}
-              placeholder={t("请先启用一个 CLI")}
-              value={targetId}
+              options={continuation ? [{ value: continuation.agentId, label: agentName(continuation.agentId) }] : [
+                ...(byRole || Object.keys(snapshot?.config.roleAgents ?? {}).length ? [{
+                  value: "byRole", label: mappedId ? tf("按角色配置 · {0}", [agentName(mappedId)]) : t("按角色配置"),
+                }] : []),
+                ...enabledAgents.map((agent) => ({ value: agent.id, label: agent.name })),
+              ]}
+              placeholder={targetId ? agentName(targetId) : t("请先启用一个 CLI")}
+              value={byRole ? "byRole" : targetId}
             /></div>
             <label className="mg-field" htmlFor="agent-collaboration-cwd">
               <span>{t("工作目录")}</span>
               <div className="mg-input-action">
-                <input id="agent-collaboration-cwd" value={targetCwd} disabled={Boolean(continuation) || busy === "submit"} placeholder="/absolute/path/to/project" spellCheck={false} autoCapitalize="off" autoCorrect="off" onChange={(event) => setCwd(event.target.value)} />
-                <button type="button" className="cx-secondary" disabled={Boolean(continuation) || busy === "submit"} onClick={() => void pickWorkDir()} title={t("选择工作目录")} aria-label={t("选择工作目录")}>
+                <input id="agent-collaboration-cwd" value={targetCwd} disabled={Boolean(continuation) || submitting} placeholder="/absolute/path/to/project" spellCheck={false} autoCapitalize="off" autoCorrect="off" onChange={(event) => setCwd(event.target.value)} />
+                <button type="button" className="cx-secondary" disabled={Boolean(continuation) || submitting} onClick={() => void pickWorkDir()} title={t("选择工作目录")} aria-label={t("选择工作目录")}>
                   <FolderOpen size={14} aria-hidden="true" />{t("选择目录")}
                 </button>
               </div>
@@ -701,23 +839,23 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
           <div className="agent-collaboration-form-row">
             <div className="mg-field"><span>{t("任务角色")}</span><AppSelect
               ariaLabel={t("任务角色")}
-              disabled={busy === "submit"}
+              disabled={submitting}
               id="agent-collaboration-role"
               onChange={(next) => setTaskRole(next as AgentRole)}
-              options={Object.entries(roleLabels).map(([value, label]) => ({ value, label: t(label) }))}
+              options={Object.entries(roleLabels).map(([value, label]) => ({ value, label }))}
               value={taskRole}
             /></div>
             {targetAgent?.id === "codex" && roleRouting.routeCodexCliTasks && <div className="mg-field"><span>{t("模型组覆盖")}</span><AppSelect
               ariaLabel={t("模型组覆盖")}
-              disabled={busy === "submit"}
+              disabled={submitting}
               id="agent-collaboration-model-group"
               onChange={setTaskModelGroup}
               options={[{ value: "", label: t("按角色配置") }, ...roleGroupOptions.slice(1)]}
               value={taskModelGroup}
             /></div>}
           </div>
-          <label className="mg-field" htmlFor="agent-collaboration-prompt"><span>{continuation ? t("追加任务或问题") : t("任务内容")}</span><textarea id="agent-collaboration-prompt" ref={promptRef} rows={4} value={prompt} disabled={busy === "submit"} placeholder={continuation ? t("基于刚才的结果，继续…") : t("描述目标、需要检查的文件，以及希望返回的结果…")} onChange={(event) => setPrompt(event.target.value)} /></label>
-          <div className="agent-collaboration-form-footer"><p className="agent-collaboration-hint" id="agent-collaboration-submit-hint">{formDisabledReason || (targetQueue.willQueue ? tf("此 Agent 还有 {0} 个任务未结束，新任务会排队，前面的结束后按提交顺序自动启动。", [targetQueue.active]) : targetQueue.running ? tf("此 Agent 正在执行 {0} 个任务（同时最多 {1} 个），新任务会直接并发启动。", [targetQueue.running, targetQueue.concurrency]) : t("新任务会创建 CLI 会话。已有任务可在结果区选择“继续该任务”。"))}{!formDisabledReason && sameCwdRunning > 0 ? ` ${tf("同一工作目录已有 {0} 个任务在运行，并发执行可能互相修改相同文件，建议使用不同的工作目录。", [sameCwdRunning])}` : null}</p><button type="submit" className="cx-primary" aria-describedby="agent-collaboration-submit-hint" disabled={Boolean(busy) || Boolean(formDisabledReason) || !prompt.trim() || !targetCwd.trim()}>{busy === "submit" ? <Loader2 size={15} className="agent-collaboration-spin" /> : <Play size={15} />}{busy === "submit" ? t("提交中…") : continuation ? t("发送并续聊") : t("提交任务")}</button></div>
+          <label className="mg-field" htmlFor="agent-collaboration-prompt"><span>{continuation ? t("追加任务或问题") : t("任务内容")}</span><textarea id="agent-collaboration-prompt" ref={promptRef} rows={4} value={prompt} disabled={submitting} placeholder={continuation ? t("基于刚才的结果，继续…") : t("描述目标、需要检查的文件，以及希望返回的结果…")} onChange={(event) => setPrompt(event.target.value)} /></label>
+          <div className="agent-collaboration-form-footer"><p className="agent-collaboration-hint" id="agent-collaboration-submit-hint">{formDisabledReason || (byRole ? t("请在任务记录中核对执行器和工作目录，批准后才会启动 CLI。") : targetQueue.willQueue ? tf("此 Agent 还有 {0} 个任务未结束，新任务会排队，前面的结束后按提交顺序自动启动。", [targetQueue.active]) : targetQueue.running ? tf("此 Agent 正在执行 {0} 个任务（同时最多 {1} 个），新任务会直接并发启动。", [targetQueue.running, targetQueue.concurrency]) : t("新任务会创建 CLI 会话。已有任务可在结果区选择“继续该任务”。"))}{!formDisabledReason && sameCwdRunning > 0 ? ` ${tf("同一工作目录已有 {0} 个任务在运行，并发执行可能互相修改相同文件，建议使用不同的工作目录。", [sameCwdRunning])}` : null}</p><button type="submit" className="cx-primary" aria-describedby="agent-collaboration-submit-hint" disabled={Boolean(busy) || Boolean(formDisabledReason) || !prompt.trim() || !targetCwd.trim()}>{submitting ? <Loader2 size={15} className="agent-collaboration-spin" /> : <Play size={15} />}{submitting ? t("提交中…") : continuation ? t("发送并续聊") : byRole ? t("提交审批") : t("提交任务")}</button></div>
         </form>
       </section>
 
@@ -725,7 +863,7 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
         <div className="agent-collaboration-section-head">
           <div>
             <h2 id="agent-collaboration-tasks-title">{t("任务与结果")} <span className="agent-collaboration-count">{tasks.length}</span></h2>
-            <p role="status">{hasRunnableTasks ? t("任务执行期间每 2 秒更新状态。") : hasApprovalPending ? t("待批准任务每 2 秒更新状态。") : t("每 10 秒检查新任务，可接收其他客户端派发的任务。")}</p>
+            <p role="status">{autoApproveActive ? t("自动批准已开启，每 2 秒检查新任务。") : hasRunnableTasks ? t("任务执行期间每 2 秒更新状态。") : hasApprovalPending ? t("待批准任务每 2 秒更新状态。") : t("每 10 秒检查新任务，可接收其他客户端派发的任务。")}</p>
             {agentLoads.length > 0 && <p className="agent-collaboration-hint" aria-label={t("各 Agent 并发情况")}>{agentLoads.map(({ agent, state }) => tf("{0}：执行中 {1}/{2}，待批准 {3}，排队 {4}", [agent.name, state.running, state.concurrency, state.awaitingApproval, state.queued])).join(t("；"))}</p>}
           </div>
           {tasks.some((task) => !unfinished(task)) ? (
@@ -810,7 +948,7 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
                   >
                     <span className="agent-collaboration-task-title"><strong>{agentName(task.agentId)}</strong><span className="agent-collaboration-status" data-status={task.status}>{statusLabel(task.status)}</span></span>
                     <span className="agent-collaboration-task-prompt">{task.prompt}</span>
-                    <small>{formatTime(task.createdAtMs)}{task.role ? ` · ${t(roleLabels[task.role])}` : ""}{task.modelGroup ? ` · group/${task.modelGroup}` : ""}{task.parentTaskId ? ` · ${t("续聊")}` : ""}</small>
+                    <small>{formatTime(task.createdAtMs)}{task.role ? ` · ${roleLabels[task.role]}` : ""}{task.roleMapped ? ` · ${t("角色映射")}` : ""}{task.modelGroup ? ` · group/${task.modelGroup}` : ""}{task.parentTaskId ? ` · ${t("续聊")}` : ""}</small>
                   </button>
                 </li>
               );
@@ -852,7 +990,8 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
             </div></div>
             <dl className="agent-collaboration-task-meta">
               <dt>{t("工作目录")}</dt><dd>{selected.cwd}</dd>
-              {selected.role && <><dt>{t("角色")}</dt><dd>{t(roleLabels[selected.role])}</dd></>}
+              {selected.role && <><dt>{t("角色")}</dt><dd>{roleLabels[selected.role]}</dd></>}
+              {selected.roleMapped && selected.role && <><dt>{t("角色映射")}</dt><dd>{roleLabels[selected.role]} → {agentName(selected.agentId)} ({selected.agentId})</dd></>}
               {selected.modelGroup && <><dt>{t("模型组快照")}</dt><dd>group/{selected.modelGroup}</dd></>}
               <dt>{t("任务 ID")}</dt><dd>{selected.id}</dd>
               <dt>{t("更新时间")}</dt><dd>{formatTime(selected.updatedAtMs)}</dd>

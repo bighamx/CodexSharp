@@ -43,6 +43,7 @@ pub struct QuotaWindow {
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderQuota {
+    pub plan_type: Option<String>,
     pub windows: Vec<QuotaWindow>,
     pub updated_at_ms: u64,
     /// 完整 usage 库存；部分响应头不能证明未返回的窗口不适用。
@@ -57,6 +58,8 @@ pub struct ProviderQuota {
 struct QuotaCache {
     readings: HashMap<String, ProviderQuota>,
     accounts: HashMap<String, String>,
+    // 同一供应商可能换账号。只存本轮登录的摘要和观察时间，不保留令牌或用户信息。
+    copilot_students: HashMap<String, ([u8; 32], Instant)>,
 }
 
 fn cache() -> &'static Mutex<QuotaCache> {
@@ -69,6 +72,22 @@ fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(0)
+}
+
+pub(super) fn set_student_status(reference: String, login: [u8; 32], student: bool) {
+    let mut cache = cache().lock().unwrap_or_else(|e| e.into_inner());
+    if student {
+        cache.copilot_students.insert(reference, (login, Instant::now()));
+    } else if cache.copilot_students.get(&reference).is_some_and(|(key, _)| key == &login) {
+        cache.copilot_students.remove(&reference);
+    }
+}
+
+pub(super) fn confirmed_student(reference: &str, login: [u8; 32]) -> bool {
+    let cache = cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.copilot_students.get(reference).is_some_and(|(key, observed)| {
+        key == &login && observed.elapsed() < Duration::from_secs(900)
+    })
 }
 
 pub fn record(relay_id: &str, quota: ProviderQuota) {
@@ -180,11 +199,78 @@ pub fn best_remaining(relay: &RelayProfile) -> Option<f64> {
         .reduce(f64::max)
 }
 
+/// 顺序即优先级。未知或过期的读数不能证明额度已经恢复。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum ResetRank {
+    Known(u64),
+    Unknown,
+    Limited,
+}
+
+fn reset_priority_rank(
+    quota: Option<&ProviderQuota>,
+    policy: Option<&SubscriptionPolicy>,
+    now: u64,
+) -> ResetRank {
+    if policy.is_some_and(|policy| policy.default_used_percent_limit == Some(0)) {
+        return ResetRank::Limited;
+    }
+    let Some(quota) = quota else {
+        return ResetRank::Unknown;
+    };
+    let max_age = policy.map_or(600, |policy| policy.max_age_seconds);
+    let fresh = |at| at <= now && now - at <= max_age.saturating_mul(1000);
+    if fresh(quota.updated_at_ms)
+        && (quota.official_allowed == Some(false)
+            || (quota.official_limit_reached == Some(true) && quota.official_allowed != Some(true)))
+    {
+        return ResetRank::Limited;
+    }
+    let mut uncertain = !fresh(quota.updated_at_ms);
+    let mut rank = ResetRank::Unknown;
+    for window in &quota.windows {
+        if !fresh(window.observed_at_ms.unwrap_or(quota.updated_at_ms))
+            || !window.used_percent.is_finite()
+            || !(0.0..=100.0).contains(&window.used_percent)
+            || window.resets_at_ms.is_some_and(|at| at <= now)
+        {
+            uncertain = true;
+            continue;
+        }
+        let cap = policy.and_then(|policy| {
+            window.window_minutes
+                .and_then(|minutes| policy.window_used_percent_limits.get(&minutes.to_string()).copied())
+                .or(policy.default_used_percent_limit)
+        }).unwrap_or(100).min(100);
+        if window.used_percent >= f64::from(cap) {
+            return ResetRank::Limited;
+        }
+        if window.window_minutes == Some(300) && let Some(at) = window.resets_at_ms {
+            rank = ResetRank::Known(at);
+        }
+    }
+    if uncertain { ResetRank::Unknown } else { rank }
+}
+
+pub(super) fn best_reset_priority_rank(gateway: &GatewaySettings, relay: &RelayProfile) -> ResetRank {
+    let now = now_ms();
+    relay.credential_views().iter().map(|view| {
+        // 单账号已经通过 DispatchGate；多账号时不能拿未放行账号的重置时间参与排序。
+        if !relay.accounts.is_empty() && dispatch_decision_at(gateway, view, now).is_err() {
+            return ResetRank::Limited;
+        }
+        let quota = quota_for_relay(view);
+        let policy = shared_policy(gateway, view);
+        reset_priority_rank(quota.as_ref(), policy.as_ref(), now)
+    }).min().unwrap_or(ResetRank::Unknown)
+}
+
 /// 忘掉一个供应商的额度（删除供应商时用：`login:chatgpt` 的 id 会被新登录的账号复用，
 /// 不清的话新账号会沿用旧账号的额度）。它名下其余账号的额度一起清掉。
 pub fn forget(relay_id: &str) {
     let prefix = format!("{relay_id}{}", crate::settings::ACCOUNT_REF_SEPARATOR);
     let mut cache = cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.copilot_students.retain(|key, _| key != relay_id && !key.starts_with(&prefix));
     cache.accounts.retain(|key, _| key != relay_id && !key.starts_with(&prefix));
     cache.readings.retain(|key, _| key != relay_id && !key.starts_with(&prefix));
 }
@@ -192,6 +278,7 @@ pub fn forget(relay_id: &str) {
 /// 只忘掉一个凭据（供应商本身或其中一个账号）的额度。
 pub fn forget_credential(credential: &str) {
     let mut cache = cache().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    cache.copilot_students.remove(credential);
     cache.accounts.remove(credential);
     cache.readings.remove(credential);
 }
@@ -480,6 +567,8 @@ pub fn parse_chatgpt_usage(value: &Value, now_ms: u64) -> Option<ProviderQuota> 
         windows,
         updated_at_ms: now_ms,
         windows_complete: true,
+        plan_type: value.get("plan_type").and_then(Value::as_str)
+            .map(str::trim).filter(|plan| !plan.is_empty()).map(str::to_owned),
         official_allowed: allowed,
         official_limit_reached: reached,
         credits_available: value.get("credits").and_then(|credits| {
@@ -867,6 +956,31 @@ mod tests {
             }))
             .unwrap(),
         );
+    }
+
+    #[test]
+    fn subscription_reset_rank_handles_weekly_limits_unknown_and_stale_readings() {
+        let now = 10_000_000;
+        let mut quota = ProviderQuota {
+            updated_at_ms: now,
+            windows: vec![QuotaWindow { window_minutes: Some(300), used_percent: 50.0,
+                resets_at_ms: Some(now + 10_000), ..Default::default() }],
+            ..Default::default()
+        };
+        assert_eq!(reset_priority_rank(Some(&quota), None, now), ResetRank::Known(now + 10_000));
+        quota.windows.push(QuotaWindow { window_minutes: Some(10080), used_percent: 100.0,
+            resets_at_ms: Some(now + 100_000), ..Default::default() });
+        assert_eq!(reset_priority_rank(Some(&quota), None, now), ResetRank::Limited);
+        quota.windows.pop();
+        quota.windows[0].resets_at_ms = Some(now);
+        assert_eq!(reset_priority_rank(Some(&quota), None, now), ResetRank::Unknown);
+        quota.windows[0].resets_at_ms = Some(now + 10_000);
+        quota.updated_at_ms = now - 601_000;
+        assert_eq!(reset_priority_rank(Some(&quota), None, now), ResetRank::Unknown);
+        assert_eq!(reset_priority_rank(None, None, now), ResetRank::Unknown);
+        quota.updated_at_ms = now;
+        let policy = SubscriptionPolicy { default_used_percent_limit: Some(40), ..Default::default() };
+        assert_eq!(reset_priority_rank(Some(&quota), Some(&policy), now), ResetRank::Limited);
     }
 
     fn reading(used_percent: f64, updated_at_ms: u64, resets_at_ms: u64) -> ProviderQuota {
@@ -1514,6 +1628,7 @@ mod tests {
 
     #[test]
     fn parses_chatgpt_usage_and_copilot_user() {
+        assert_eq!(weekly_usage("free", 1000).plan_type.as_deref(), Some("free"));
         let usage = json!({
             "plan_type": "pro",
             "rate_limit": {

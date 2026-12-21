@@ -10,6 +10,8 @@ import { CSS as DndCSS } from "@dnd-kit/utilities";
 import { invoke } from "@tauri-apps/api/core";
 import { createPortal } from "react-dom";
 import { appConfirm } from "./app-dialog";
+import { ProviderFilesField, showProviderFiles } from "./ProviderFilesField";
+import { canSharePoolProvider, copyProviderImportLink } from "./provider-import-link";
 import {
   abandonResetCardOperation,
   beginResetCardOperation,
@@ -21,7 +23,7 @@ import {
   usableResetCardCount,
 } from "./reset-card-operation";
 import { Check, ChevronRight, Copy, GripVertical, Pencil, Plus, RefreshCw, Search, X, Zap } from "lucide-react";
-import { getLanguage, t, tf } from "./i18n";
+import { intlLocale, t, tf } from "./i18n";
 import { providerPoolSections, reorderProviderSlots } from "./provider-pool-layout";
 import { RelayBillingRefreshButton, RelayBillingRetry, useProviderBalance, useRelayBillingProbe } from "./RelayBillingLine";
 import { relayBillingGatewayCacheKey, type RelayBillingProbe } from "./relay-billing";
@@ -120,6 +122,7 @@ export function poolProviderDeleteImpact(payload: GatewayPayload | null | undefi
       || refsModel(binding.claudeRoles?.sonnet, exclude)
       || refsModel(binding.claudeRoles?.haiku, exclude)
       || refsModel(binding.claudeRoles?.subagent, exclude)
+      || refsModel(binding.claudeAutoModeModel, exclude)
     ));
     const imageHit = imageModel.trim().toLowerCase().startsWith(prefix);
     if (directHit || bindingHit || imageHit) affectedAgents.push(agent.name);
@@ -195,7 +198,7 @@ const MODEL_CHIP_COLLAPSE = 8;
 /** 重置卡的时间只到分钟；缺失时间由调用方分别标注。 */
 function creditTime(value: number | null | undefined, missing: string): string {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return missing;
-  return new Date(value).toLocaleString(getLanguage() === "en" ? "en-US" : "zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
+  return new Date(value).toLocaleString(intlLocale(), { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
 }
 
 /**
@@ -384,6 +387,7 @@ export function ProvidersView({
       entry={entry}
       expanded={expanded === entry.id}
       key={entry.id}
+      notify={notify}
       onEdit={(focus) => setForm({ mode: "edit", entry, focus })}
       loggingIn={Boolean(entry.account) && loginPending === entry.account}
       onRelogin={() => void login(entry.account as AccountKind)}
@@ -871,6 +875,7 @@ function PoolRow({
   payload,
   busy,
   run,
+  notify,
   expanded,
   dragging,
   onToggleExpand,
@@ -882,6 +887,7 @@ function PoolRow({
   payload: GatewayPayload | null;
   busy: string | null;
   run: Run;
+  notify: Notify;
   expanded: boolean;
   dragging: boolean;
   onToggleExpand: () => void;
@@ -1266,6 +1272,17 @@ function PoolRow({
                   <Zap className="h-3.5 w-3.5" />
                   {t("测试")}
                 </button>
+                {canSharePoolProvider(entry) ? (
+                  <button
+                    className="gw-text-button"
+                    disabled={busy !== null}
+                    onClick={() => void copyProviderImportLink(entry, notify)}
+                    title={t("复制 codexplusplus:// 一键导入链接（API Key 已替换为占位符，不含真实密钥）")}
+                    type="button"
+                  >
+                    {t("复制导入链接")}
+                  </button>
+                ) : null}
                 {entry.account ? (
                   <button className="gw-text-button" disabled={busy !== null || loggingIn} onClick={onRelogin} type="button">
                     {loggingIn ? t("登录中…") : t("重新登录")}

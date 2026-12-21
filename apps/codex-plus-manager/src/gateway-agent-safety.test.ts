@@ -49,7 +49,13 @@ test("供应商配置总开关关闭时只阻止 Codex 重新接入，旧 payloa
   assert.match(agents, /run\(`save:\$\{agent\.agent\}`, "save_gateway_binding", \{ agent: agent\.agent, binding: bindingFromDraft\(next, binding, item\) \}/);
   const app = readAppSource();
   assert.match(app, /onOpenCodexProviderSettings=\{\(addDirectProvider\) => \{[\s\S]*?switchTool\("codex", "relay"\)/);
-  assert.match(app, /takenOverByGateway && normalized\.relayProfilesEnabled \? null : \(/);
+  // 网关接管期间先预览还原，不能直接切掉配置开关。接管关闭时仍可单独恢复写入。
+  const managed = app.split("takenOverByGateway && normalized.relayProfilesEnabled ? (")[1];
+  assert.ok(managed);
+  const [preview, toggle] = managed.split(/\n\s*\) : \(\n\s*<>/);
+  assert.match(preview, /onDisconnectGateway\(\)[\s\S]*?预览断开并还原/);
+  assert.doesNotMatch(preview, /<Switch|relayProfilesEnabled:/);
+  assert.match(toggle, /label=\{t\("启用供应商配置切换"\)\}[\s\S]*?relayProfilesEnabled: !normalized\.relayProfilesEnabled/);
 });
 
 test("预览授权绑定Agent与非空token；文件状态和未知诊断证据不被误标成功", () => {
@@ -67,7 +73,7 @@ test("预览授权绑定Agent与非空token；文件状态和未知诊断证据�
   for (const code of [
     "endpoint_match", "credential_match", "credential_sealed", "selection_match", "managed_config_match", "config_missing", "config_unreadable",
     "config_invalid", "config_unverified", "unsupported_agent", "endpoint_missing", "endpoint_invalid", "endpoint_changed",
-    "endpoint_host_mismatch", "endpoint_port_mismatch", "endpoint_path_mismatch", "selection_changed", "credential_changed", "managed_config_changed",
+    "endpoint_host_mismatch", "endpoint_port_mismatch", "endpoint_path_mismatch", "workspace_backend_stale", "selection_changed", "credential_changed", "managed_config_changed",
   ]) assert.notEqual(diagnosticEvidenceLabel(code), "诊断信息待确认", `后端证据码 ${code} 应有可读文案`);
   for (const kind of ["auth_invalid", "rate_limited", "quota_exhausted", "server_error", "client_error", "upstream_error", "transport", "cooling"]) {
     assert.notEqual(diagnosticErrorLabel(kind), "错误原因待确认", `后端错误码 ${kind} 应有可读文案`);

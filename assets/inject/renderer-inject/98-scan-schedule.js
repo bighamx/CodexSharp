@@ -24,6 +24,7 @@
   function scanRelevantSelector() {
     return [
       selectors.sidebarThread,
+      ...(typeof codexPlusIsWindowsPlatform !== "undefined" && codexPlusIsWindowsPlatform ? ['[role="dialog"] input[aria-label]'] : []),
       '[data-app-action-sidebar-section-heading="Chats"]',
       '[data-app-action-sidebar-section-heading="Projects"]',
       '[data-codex-archive-page-row="true"]',
@@ -34,10 +35,16 @@
       '[class*="user-message"]',
       '[class*="UserMessage"]',
       ".composer-footer",
+      '.thread-composer-column aside',
+      '.thread-composer-column button[data-composer-navigation-target="reasoning"]',
       selectors.appHeader,
       selectors.archiveNav,
       selectors.pluginNavButton,
-      'aside.app-shell-left-panel nav[role="navigation"]',
+      'aside.app-shell-left-panel nav',
+      'nav[aria-label="聊天历史记录"]',
+      'nav[aria-label="Chat history"]',
+      '.sidebar-navigation[style*="--sidebar-customization-row-count"]',
+      '[role="menuitem"][data-sidebar-destination]',
       'nav[data-app-navigation-rail]',
       // 审批卡片出现时补上拓展的 approval 插槽。
       "[data-codex-approval-surface]",
@@ -109,7 +116,7 @@
     }
     window.__codexSessionDeleteScanPending = false;
     scan();
-    if (typeof codexPlusRefreshInjectedLocale === "function" && codexPlusUiIsEnglish()) {
+    if (typeof codexPlusRefreshInjectedLocale === "function" && codexPlusUiWantsTranslation()) {
       codexPlusRefreshInjectedLocale();
     }
   }
@@ -189,7 +196,7 @@
       }
       try {
         installCodexPlusNavigationEntries();
-        if (typeof codexPlusRefreshInjectedLocale === "function" && codexPlusUiIsEnglish()) {
+      if (typeof codexPlusRefreshInjectedLocale === "function" && codexPlusUiWantsTranslation()) {
           codexPlusRefreshInjectedLocale();
         }
       } catch {}

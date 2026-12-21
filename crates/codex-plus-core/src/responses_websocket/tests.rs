@@ -170,12 +170,16 @@ async fn send<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
 async fn next<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     ws: &mut WebSocketStream<S>,
 ) -> Value {
+    tokio::time::timeout(Duration::from_secs(5), next_text(ws))
+        .await
+        .expect("WS fixture timed out")
+}
+// 大消息用例有自己的总等待时间，不再让普通消息的 5 秒超时提前截断它。
+async fn next_text<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+) -> Value {
     loop {
-        let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
-            .await
-            .expect("WS fixture timed out")
-            .unwrap()
-            .unwrap();
+        let frame = ws.next().await.unwrap().unwrap();
         if let Message::Text(text) = frame {
             return serde_json::from_str(&text).unwrap();
         }
@@ -255,6 +259,156 @@ async fn helper_ws_preserves_warmup_tools_and_rewrites_review_model() {
     drop(ws);
     finish(task).await;
     finish(upstream).await;
+}
+
+fn interrupt(id: &str) -> Value {
+    json!({"type":"response.interrupt","response_id":id,"mode":"discard_partial_items"})
+}
+
+#[test]
+fn ws_interrupt_validates_controls_separately_from_create() {
+    let mut named = interrupt("resp");
+    named["stream_id"] = json!("a");
+    assert!(matches!(parse_client_event(&named.to_string()),
+        Ok(ClientEvent::Interrupt(lane, id)) if lane == "a" && id == "resp"));
+    for (event, field) in [
+        (json!({"type":"response.cancel","stream_id":"a"}), "事件类型"),
+        (json!({"type":"response.create","stream_id":""}), "stream_id"),
+        (json!({"type":"response.interrupt","stream_id":1}), "stream_id"),
+        (interrupt(" "), "response_id"),
+        (json!({"type":"response.interrupt","response_id":"r","mode":"bad"}), "mode"),
+    ] {
+        let error = parse_client_event(&event.to_string()).unwrap_err();
+        let value: Value = serde_json::from_str(error.to_text().unwrap()).unwrap();
+        assert_eq!(value["status"], 400);
+        assert!(value["error"]["message"].as_str().unwrap().contains(field));
+        if event["stream_id"] == "a" {
+            assert_eq!(value["stream_id"], "a");
+        }
+    }
+}
+
+#[test]
+fn ws_interrupt_requires_official_lite_upstream() {
+    let url = reqwest::Url::parse("https://chatgpt.com/backend-api/codex/responses").unwrap();
+    let relay = reqwest::Url::parse("https://chatgpt.com.example.org/v1/responses").unwrap();
+    let lite = json!({"client_metadata":{"ws_request_header_x_openai_internal_codex_responses_lite":"true"}});
+    assert!(supports_interrupt(&url, Some("account"), &lite));
+    assert!(!supports_interrupt(&relay, Some("account"), &lite));
+    assert!(!supports_interrupt(&url, None, &lite));
+    assert!(!supports_interrupt(&url, Some("account"), &create("")));
+}
+
+#[tokio::test]
+async fn ws_interrupt_routes_once_by_active_id_and_correlates_late_ack() {
+    if isolated("ws_interrupt_routes_once_by_active_id_and_correlates_late_ack").await {
+        return;
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _fixture = Fixture::new(profile(listener.local_addr().unwrap()));
+    let mut active = HashMap::new();
+    let mut connections = HashMap::new();
+    let mut receivers = HashMap::new();
+    for lane in ["", "a"] {
+        let (opened, _peer) = tokio::join!(
+            prepare_request(
+                lane.into(), create(lane), ClientHeaders::read(""), "/v1/responses".into(),
+                crate::launcher::ProxyOpener::Legacy, Arc::new(Mutex::new(Registry::default())),
+            ),
+            async { tokio_tungstenite::accept_async(listener.accept().await.unwrap().0).await.unwrap() },
+        );
+        let mut response = opened.map_err(|error| error.message).unwrap().response;
+        // 仅在模拟连接上开启能力，用写队列检查实际发往哪条连接的帧。
+        response.ready.can_interrupt = true;
+        response.response_id = Some("resp".into());
+        let (sender, receiver) = tokio::sync::mpsc::channel(4);
+        receivers.insert(lane, receiver);
+        connections.insert(response.ready.connection.clone(), Connection {
+            sender, task: tokio::spawn(async {}), pending_interrupts: HashMap::new(),
+        });
+        active.insert(lane.to_owned(), response);
+    }
+    forward_interrupt(&mut active, &mut connections, "", "resp".into()); // ID 有歧义
+    active.get_mut("").unwrap().response_id = Some("default".into());
+    forward_interrupt(&mut active, &mut connections, "a", "default".into()); // lane 冲突
+    forward_interrupt(&mut active, &mut connections, "", "stale".into());
+    assert!(receivers.values_mut().all(|rx| rx.try_recv().is_err()));
+    forward_interrupt(&mut active, &mut connections, "", "resp".into());
+    forward_interrupt(&mut active, &mut connections, "a", "resp".into());
+    let sent = receivers.get_mut("a").unwrap().try_recv().unwrap();
+    let mut expected = interrupt("resp");
+    expected["stream_id"] = json!("a");
+    assert_eq!(serde_json::from_str::<Value>(sent.to_text().unwrap()).unwrap(), expected);
+    assert!(receivers.values_mut().all(|rx| rx.try_recv().is_err()));
+    assert_eq!(active.len(), 2);
+    let ack = json!({"type":"response.interrupt.accepted","response_id":"resp"});
+    let other = connections.get_mut(&active[""].ready.connection).unwrap();
+    assert!(interrupt_ack(other, ack.clone()).is_none());
+    let target = connections.get_mut(&active.remove("a").unwrap().ready.connection).unwrap();
+    let mut wrong = ack.clone();
+    wrong["stream_id"] = json!("b");
+    assert!(interrupt_ack(target, wrong).is_none());
+    let received = interrupt_ack(target, ack.clone()).unwrap();
+    let value: Value = serde_json::from_str(received.to_text().unwrap()).unwrap();
+    assert_eq!(value["stream_id"], "a");
+    assert_eq!(value["type"], "response.interrupt.accepted");
+    assert!(interrupt_ack(target, ack).is_none());
+
+    forward_interrupt(&mut active, &mut connections, "", "default".into());
+    let sent = receivers.get_mut("").unwrap().try_recv().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(sent.to_text().unwrap()).unwrap(), interrupt("default"));
+    let failed = json!({"type":"response.interrupt.failed","response_id":"default"});
+    let other = connections.get_mut(&active[""].ready.connection).unwrap();
+    let received = interrupt_ack(other, failed.clone()).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(received.to_text().unwrap()).unwrap(), failed);
+    assert!(active.contains_key(""));
+}
+
+#[tokio::test]
+async fn helper_ws_interrupt_drains_unknown_upstream_and_preserves_continuation() {
+    if isolated("helper_ws_interrupt_drains_unknown_upstream_and_preserves_continuation").await {
+        return;
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _fixture = Fixture::new(profile(listener.local_addr().unwrap()));
+    let (url, task) = helper(1).await;
+    let mut ws = client(&format!("{url}/v1/responses"), &[]).await;
+    let mut request = create("");
+    request["client_metadata"] = json!({"ws_request_header_x_openai_internal_codex_responses_lite":"true"});
+    send(&mut ws, request).await;
+    let (socket, _) = listener.accept().await.unwrap();
+    let mut upstream = tokio_tungstenite::accept_async(socket).await.unwrap();
+    assert_eq!(next(&mut upstream).await["type"], "response.create");
+    send(&mut upstream, json!({"type":"response.created","response":{"id":"main"}})).await;
+    assert_eq!(next(&mut ws).await["response"]["id"], "main");
+    send(&mut upstream, json!({"type":"response.output_item.done","output_index":0,
+        "item":{"type":"reasoning","id":"rs_1","summary":[]}})).await;
+    assert_eq!(next(&mut ws).await["type"], "response.output_item.done");
+    send(&mut ws, interrupt("main")).await;
+    // 并发 lane 的 create 是同一条下游连接的读屏障，中断不能变成上游请求或本地错误。
+    send(&mut ws, create("other")).await;
+    let other = next(&mut upstream).await;
+    assert_eq!(other["type"], "response.create");
+    assert_eq!(other["stream_id"], "other");
+    send(&mut upstream, completed("other", "other")).await;
+    assert_eq!(next(&mut ws).await["response"]["id"], "other");
+    send(&mut upstream, completed("main", "")).await;
+    let terminal = next(&mut ws).await;
+    assert_eq!(terminal["type"], "response.completed");
+    assert_eq!(terminal["response"]["usage"]["total_tokens"], 4);
+    send(&mut ws, interrupt("main")).await;
+    let mut continuation = create("");
+    continuation["previous_response_id"] = json!("main");
+    send(&mut ws, continuation).await;
+    let followup = next(&mut upstream).await;
+    assert_eq!(followup["type"], "response.create");
+    assert_eq!(followup["previous_response_id"], "main");
+    send(&mut upstream, completed("followup", "")).await;
+    assert_eq!(next(&mut ws).await["response"]["id"], "followup");
+    assert!(!http_fallback_active());
+    ws.close(None).await.unwrap();
+    drop(ws);
+    finish(task).await;
 }
 
 #[tokio::test]
@@ -418,6 +572,7 @@ async fn gateway_ws_http_fallback_waits_for_other_active_lanes_before_closing() 
         let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
         let event = next(&mut ws).await;
         assert_eq!(event["stream_id"], "a");
+        send(&mut ws, json!({"type":"response.created","stream_id":"a","response":{"id":"a1"}})).await;
         release_rx.await.unwrap();
         send(&mut ws, completed("a1", "a")).await;
         let _ = ws.next().await;
@@ -442,7 +597,7 @@ async fn gateway_ws_http_fallback_waits_for_other_active_lanes_before_closing() 
     let mut first = create("a");
     first["model"] = json!("ws-test/ws-model");
     send(&mut ws, first).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(next(&mut ws).await["response"]["id"], "a1");
     let mut other = create("b");
     other["model"] = json!("ws-http-only/ws-model");
     send(&mut ws, other).await;
@@ -450,7 +605,8 @@ async fn gateway_ws_http_fallback_waits_for_other_active_lanes_before_closing() 
     let error = next(&mut ws).await;
     assert_eq!(error["stream_id"], "b", "{error}");
     assert_eq!(error["type"], "error");
-    // 排空期间新的请求直接拒绝，不再发往上游。
+    // 排空期间只拒绝新请求，进行中响应的控制帧不能收到 503 或导致提前关闭。
+    send(&mut ws, interrupt("a1")).await;
     send(&mut ws, create("c")).await;
     let rejected = next(&mut ws).await;
     assert_eq!(rejected["stream_id"], "c", "{rejected}");
@@ -812,6 +968,11 @@ async fn isolated(name: &str) -> bool {
         .env(crate::paths::STATE_DIR_ENV, temp.path().join("state"))
         .env("CODEX_HOME", temp.path().join("home"))
         .kill_on_drop(true);
+    // 未优化的网关任务在 Windows/Linux 的默认测试栈上会溢出。仅测试子进程
+    // 对齐常驻 helper 的 8 MiB 线程栈，release 测试仍使用原有栈预算。
+    if cfg!(debug_assertions) {
+        command.env("RUST_MIN_STACK", "8388608");
+    }
     let output = tokio::time::timeout(Duration::from_secs(25), command.output())
         .await
         .expect("isolated WS test timed out")
@@ -1140,6 +1301,588 @@ async fn helper_ws_unknown_previous_response_asks_for_full_context_without_upstr
     ws.close(None).await.unwrap();
     drop(ws);
     finish(task).await;
+}
+
+#[tokio::test]
+async fn helper_ws_accepts_large_long_session_message_above_legacy_limits() {
+    if isolated("helper_ws_accepts_large_long_session_message_above_legacy_limits").await {
+        return;
+    }
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _fixture = Fixture::new(profile(listener.local_addr().unwrap()));
+    let large_payload = "a".repeat(33 * 1024 * 1024);
+    let expected_len = large_payload.len();
+    let upstream = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+            .max_message_size(Some(64 * 1024 * 1024))
+            .max_frame_size(Some(64 * 1024 * 1024));
+        let mut ws = tokio_tungstenite::accept_async_with_config(socket, Some(config))
+            .await
+            .unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(10), next_text(&mut ws))
+            .await
+            .expect("upstream timed out waiting for large request");
+        assert_eq!(request["type"], "response.create");
+        assert_eq!(request["input"].as_str().map(str::len), Some(expected_len));
+        send(&mut ws, completed("resp_large_ok", "")).await;
+        let _ = ws.next().await;
+    });
+    let (url, task) = helper(1).await;
+    let request = format!("{url}/v1/responses").into_client_request().unwrap();
+    let client_config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(64 * 1024 * 1024))
+        .max_frame_size(Some(64 * 1024 * 1024));
+    let (mut ws, response) =
+        tokio_tungstenite::connect_async_with_config(request, Some(client_config), false)
+            .await
+            .unwrap();
+    assert_eq!(response.status(), 101);
+    let event = json!({
+        "type": "response.create",
+        "model": "ws-model",
+        "input": large_payload,
+        "store": false
+    });
+    send(&mut ws, event).await;
+    let reply = tokio::time::timeout(Duration::from_secs(10), next_text(&mut ws))
+        .await
+        .expect("client timed out waiting for large response");
+    assert_eq!(reply["type"], "response.completed", "{reply}");
+    assert_eq!(reply["response"]["id"], "resp_large_ok");
+    ws.close(None).await.unwrap();
+    drop(ws);
+    finish(task).await;
+    finish(upstream).await;
+}
+
+#[tokio::test]
+async fn ws_config_follows_configured_http_body_limit() {
+    if isolated("ws_config_follows_configured_http_body_limit").await {
+        return;
+    }
+    let mib = 1024 * 1024;
+    let default_cfg = ws_config();
+    assert_eq!(default_cfg.max_message_size, Some(128 * mib));
+    assert_eq!(default_cfg.max_frame_size, Some(128 * mib));
+
+    crate::launcher::set_http_body_limit_bytes(256 * mib);
+    let raised_cfg = ws_config();
+    assert_eq!(raised_cfg.max_message_size, Some(256 * mib));
+    assert_eq!(raised_cfg.max_frame_size, Some(256 * mib));
+
+    crate::launcher::set_http_body_limit_bytes(16 * mib);
+    let clamped_low = ws_config();
+    assert_eq!(clamped_low.max_message_size, Some(32 * mib));
+    assert_eq!(clamped_low.max_frame_size, Some(32 * mib));
+}
+
+#[tokio::test]
+async fn helper_ws_logs_sanitized_message_too_long_and_sends_size_close_frame() {
+    if isolated("helper_ws_logs_sanitized_message_too_long_and_sends_size_close_frame").await {
+        return;
+    }
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _fixture = Fixture::new(profile(listener.local_addr().unwrap()));
+    let log_path = _fixture.temp.path().join("ws-diag.log");
+    let previous_log = crate::diagnostic_log::swap_diagnostic_log_path_for_tests(Some(log_path.clone()));
+
+    let server_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_addr = server_listener.local_addr().unwrap();
+    let limit = 64 * 1024;
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = server_listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0);
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let read_ahead = buf[header_end..].to_vec();
+        let result = handle_with_limit(
+            &mut stream,
+            &headers,
+            read_ahead,
+            "/v1/responses",
+            crate::launcher::ProxyOpener::Legacy,
+            limit,
+        )
+        .await;
+        let _ = stream.shutdown().await;
+        result
+    });
+
+    // 用真实双分片帧（每帧 40 KiB ≤ 64 KiB 单帧上限，累计 80 KiB > 64 KiB 总消息上限）
+    // 验证分帧累计超限时同样触发 MessageTooLong、发送 1009 关闭帧并记录脱敏诊断日志。
+    use tokio_tungstenite::tungstenite::protocol::frame::{
+        Frame,
+        coding::{Data, OpCode},
+    };
+    let request = format!("ws://{server_addr}/v1/responses")
+        .into_client_request()
+        .unwrap();
+    let (mut client_ws, response) = tokio_tungstenite::connect_async(request).await.unwrap();
+    assert_eq!(response.status(), 101);
+
+    let secret_marker = "SECRET_PAYLOAD_SHOULD_NOT_BE_LOGGED";
+    let mut part1 = format!(
+        "{{\"type\":\"response.create\",\"model\":\"ws-model\",\"input\":\"{secret_marker}"
+    );
+    part1.push_str(&"x".repeat(40 * 1024 - part1.len()));
+    let part2 = format!("{}\"}}", "y".repeat(40 * 1024));
+    let _ = client_ws
+        .send(Message::Frame(Frame::message(
+            part1.into_bytes(),
+            OpCode::Data(Data::Text),
+            false,
+        )))
+        .await;
+    let _ = client_ws
+        .send(Message::Frame(Frame::message(
+            part2.into_bytes(),
+            OpCode::Data(Data::Continue),
+            true,
+        )))
+        .await;
+
+    let close_code = loop {
+        match tokio::time::timeout(Duration::from_secs(5), client_ws.next()).await {
+            Ok(Some(Ok(Message::Close(Some(frame))))) => break Some(frame.code),
+            Ok(Some(Ok(_))) => continue,
+            Ok(Some(Err(_))) | Ok(None) | Err(_) => break None,
+        }
+    };
+    let server_result = tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("server task timed out")
+        .unwrap();
+    assert!(server_result.is_err(), "exceeding limit must fail server read");
+    assert_eq!(close_code, Some(CloseCode::Size), "client should receive 1009 CloseCode::Size");
+
+    let _ = crate::diagnostic_log::flush_diagnostic_log();
+    crate::diagnostic_log::set_diagnostic_log_path_for_tests(previous_log);
+    let logs = std::fs::read_to_string(&log_path).expect("read diagnostic log");
+    assert!(
+        logs.contains("helper.responses_websocket_read_error"),
+        "expected structured ws read error log, got: {logs}"
+    );
+    assert!(logs.contains("\"errorKind\":\"message_too_long\""), "{logs}");
+    assert!(logs.contains("\"direction\":\"client\""), "{logs}");
+    assert!(logs.contains("\"messageBytes\":"), "{logs}");
+    assert!(logs.contains("\"limitBytes\":65536"), "{logs}");
+    assert!(
+        !logs.contains(secret_marker),
+        "diagnostic log must never include payload content: {logs}"
+    );
+}
+
+/// 按固定节拍限速读取字节的模拟流，用于快速回归慢速上行（持续写入但总耗时超过单次停滞阈值）。
+struct ThrottledReadStream {
+    inner: tokio::io::DuplexStream,
+    max_chunk: usize,
+    delay: Duration,
+    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl ThrottledReadStream {
+    fn new(inner: tokio::io::DuplexStream, max_chunk: usize, delay: Duration) -> Self {
+        Self {
+            inner,
+            max_chunk,
+            delay,
+            sleep: None,
+        }
+    }
+}
+
+impl AsyncRead for ThrottledReadStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if let Some(sleep) = self.sleep.as_mut() {
+            match sleep.as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(()) => self.sleep = None,
+            }
+        }
+        let max_len = buf.remaining().min(self.max_chunk);
+        let mut temp = vec![0u8; max_len];
+        let mut sub = ReadBuf::new(&mut temp);
+        match Pin::new(&mut self.inner).poll_read(cx, &mut sub) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+            Poll::Ready(Ok(())) => {
+                let filled = sub.filled();
+                buf.put_slice(filled);
+                if !filled.is_empty() && !self.delay.is_zero() {
+                    self.sleep = Some(Box::pin(tokio::time::sleep(self.delay)));
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+}
+
+impl AsyncWrite for ThrottledReadStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// 写入立即返回 BrokenPipe 的模拟流，用于确定性验证 write_error 分类与诊断详情。
+struct FailingWriteStream {
+    inner: tokio::io::DuplexStream,
+}
+
+impl AsyncRead for FailingWriteStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for FailingWriteStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut TaskContext<'_>,
+        _buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Poll::Ready(Err(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "simulated upstream write broken pipe",
+        )))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        _cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[tokio::test]
+async fn upstream_slow_uplink_making_progress_completes_past_stall_timeout() {
+    // 4 KiB 缓冲 + 上游每 35ms 仅读 4 KiB，发送 64 KiB 总耗时 > 500ms（约 3 倍于 180ms 停滞阈值），
+    // 且上传中途上游发 Ping，验证按写入进度续期不会误判超时，且能正常收到响应。
+    let (client_io, server_io) = tokio::io::duplex(4 * 1024);
+    let client_ws = WebSocketStream::from_raw_socket(
+        ProgressStream::new(client_io),
+        Role::Client,
+        Some(ws_config()),
+    )
+    .await;
+    let server_ws = WebSocketStream::from_raw_socket(
+        ThrottledReadStream::new(server_io, 4 * 1024, Duration::from_millis(35)),
+        Role::Server,
+        Some(ws_config()),
+    )
+    .await;
+
+    let payload_text = format!(
+        r#"{{"type":"response.create","input":"{}"}}"#,
+        "a".repeat(64 * 1024)
+    );
+    let expected = payload_text.clone();
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::channel(8);
+    let conn = start_connection_with_stall_timeout(
+        "slow-progress".into(),
+        client_ws,
+        events_tx,
+        Duration::from_millis(180),
+    );
+
+    let server_task = tokio::spawn(async move {
+        let mut server_ws = server_ws;
+        server_ws
+            .send(Message::Ping(b"keepalive".to_vec().into()))
+            .await
+            .unwrap();
+        let mut got_text = None;
+        while let Some(frame) = server_ws.next().await {
+            match frame.unwrap() {
+                Message::Text(text) => {
+                    got_text = Some(text.to_string());
+                    break;
+                }
+                Message::Pong(_) => {}
+                other => panic!("unexpected server frame: {other:?}"),
+            }
+        }
+        assert_eq!(got_text.as_deref(), Some(expected.as_str()));
+        server_ws
+            .send(Message::Text(completed("slow-ok", "").to_string().into()))
+            .await
+            .unwrap();
+    });
+
+    let started = Instant::now();
+    conn.sender
+        .send(Message::Text(payload_text.into()))
+        .await
+        .unwrap();
+
+    match tokio::time::timeout(Duration::from_secs(5), events_rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        UpstreamEvent::Frame(id, Message::Text(text)) => {
+            assert_eq!(id, "slow-progress");
+            let value: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(value["type"], "response.completed");
+            assert_eq!(value["response"]["id"], "slow-ok");
+        }
+        other => panic!(
+            "slow uplink with active write progress should not close, got {:?}",
+            match other {
+                UpstreamEvent::Closed(id, reason) => format!("Closed({id}, {reason:?})"),
+                UpstreamEvent::Frame(id, _) => format!("Frame({id})"),
+            }
+        ),
+    }
+    assert!(
+        started.elapsed() >= Duration::from_millis(250),
+        "test should actually span past the 180ms stall timeout (elapsed={:?})",
+        started.elapsed()
+    );
+    server_task.await.unwrap();
+    drop(conn);
+}
+
+#[tokio::test]
+async fn upstream_send_stall_times_out_with_structured_diagnostic_and_no_body() {
+    let (client_io, _server_io_stalled) = tokio::io::duplex(4 * 1024);
+    let client_ws = WebSocketStream::from_raw_socket(
+        ProgressStream::new(client_io),
+        Role::Client,
+        Some(ws_config()),
+    )
+    .await;
+    let secret = "SENSITIVE_BASE64_IMAGE_PAYLOAD_NEVER_LOG";
+    let payload_text = format!(
+        r#"{{"type":"response.create","input":"{}{}"}}"#,
+        secret,
+        "z".repeat(64 * 1024)
+    );
+    let expected_bytes = payload_text.len();
+
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::channel(8);
+    let conn = start_connection_with_stall_timeout(
+        "stalled-1".into(),
+        client_ws,
+        events_tx,
+        Duration::from_millis(160),
+    );
+    conn.sender
+        .send(Message::Text(payload_text.into()))
+        .await
+        .unwrap();
+
+    let event = tokio::time::timeout(Duration::from_secs(3), events_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let UpstreamEvent::Closed(id, reason) = event else {
+        panic!("expected stalled send to emit Closed(SendTimeout)");
+    };
+    assert_eq!(id, "stalled-1");
+    match &reason {
+        UpstreamCloseReason::SendTimeout {
+            message_bytes,
+            bytes_written,
+            elapsed_ms,
+            stall_timeout_ms,
+        } => {
+            assert_eq!(*message_bytes, expected_bytes);
+            assert!(*bytes_written > 0 && (*bytes_written as usize) < expected_bytes);
+            assert!(*elapsed_ms >= 140, "elapsed_ms={elapsed_ms}");
+            assert_eq!(*stall_timeout_ms, 160);
+        }
+        other => panic!("expected SendTimeout, got {other:?}"),
+    }
+    let detail = reason.diagnostic_detail().unwrap();
+    assert_eq!(detail["reason"], "send_timeout");
+    assert_eq!(detail["duringSend"], true);
+    assert_eq!(detail["messageBytes"], expected_bytes);
+    assert_eq!(detail["stallTimeoutMs"], 160);
+    assert!(!detail.to_string().contains(secret));
+    assert!(!reason.request_log_detail().contains(secret));
+    assert!(reason.request_log_detail().contains("send_timeout"));
+    assert!(reason.client_message().contains("发送超时"));
+    drop(conn);
+}
+
+#[tokio::test]
+async fn upstream_write_error_reports_distinct_reason_and_io_kind() {
+    let (client_io, _server_io) = tokio::io::duplex(4 * 1024);
+    let client_ws = WebSocketStream::from_raw_socket(
+        ProgressStream::new(FailingWriteStream { inner: client_io }),
+        Role::Client,
+        Some(ws_config()),
+    )
+    .await;
+    let payload_text = r#"{"type":"response.create","input":"write-fail-body"}"#;
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::channel(8);
+    let conn = start_connection_with_stall_timeout(
+        "write-err-1".into(),
+        client_ws,
+        events_tx,
+        Duration::from_millis(500),
+    );
+    conn.sender
+        .send(Message::Text(payload_text.into()))
+        .await
+        .unwrap();
+
+    let event = tokio::time::timeout(Duration::from_secs(3), events_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let UpstreamEvent::Closed(id, reason) = event else {
+        panic!("expected write error to emit Closed(WriteError)");
+    };
+    assert_eq!(id, "write-err-1");
+    match &reason {
+        UpstreamCloseReason::WriteError {
+            error_kind,
+            io_kind,
+            message_bytes,
+            stall_timeout_ms,
+            ..
+        } => {
+            assert_eq!(*error_kind, "io");
+            assert_eq!(io_kind.as_deref(), Some("BrokenPipe"));
+            assert_eq!(*message_bytes, payload_text.len());
+            assert_eq!(*stall_timeout_ms, 500);
+        }
+        other => panic!("expected WriteError, got {other:?}"),
+    }
+    let detail = reason.diagnostic_detail().unwrap();
+    assert_eq!(detail["reason"], "write_error");
+    assert_eq!(detail["ioKind"], "BrokenPipe");
+    assert!(!detail.to_string().contains("write-fail-body"));
+    assert!(reason.client_message().contains("写入失败"));
+    drop(conn);
+}
+
+#[tokio::test]
+async fn upstream_remote_close_reports_close_code_distinct_from_timeout() {
+    use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+    let (client_io, server_io) = tokio::io::duplex(4 * 1024);
+    let client_ws = WebSocketStream::from_raw_socket(
+        ProgressStream::new(client_io),
+        Role::Client,
+        Some(ws_config()),
+    )
+    .await;
+    let mut server_ws =
+        WebSocketStream::from_raw_socket(server_io, Role::Server, Some(ws_config())).await;
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::channel(8);
+    let conn = start_connection_with_stall_timeout(
+        "remote-close-1".into(),
+        client_ws,
+        events_tx,
+        Duration::from_millis(500),
+    );
+
+    server_ws
+        .send(Message::Close(Some(CloseFrame {
+            code: CloseCode::Away,
+            reason: "upstream restarting".into(),
+        })))
+        .await
+        .unwrap();
+
+    let event = tokio::time::timeout(Duration::from_secs(3), events_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let UpstreamEvent::Closed(id, reason) = event else {
+        panic!("expected remote close to emit Closed(RemoteClose)");
+    };
+    assert_eq!(id, "remote-close-1");
+    assert_eq!(
+        reason,
+        UpstreamCloseReason::RemoteClose {
+            close_code: Some(1001),
+            eof: false,
+            during_send: false,
+            message_bytes: None,
+            bytes_written: None,
+            elapsed_ms: None,
+        }
+    );
+    let detail = reason.diagnostic_detail().unwrap();
+    assert_eq!(detail["reason"], "remote_close");
+    assert_eq!(detail["closeCode"], 1001);
+    assert_eq!(detail["eof"], false);
+    assert!(reason.client_message().contains("连接已关闭"));
+    drop(conn);
+}
+
+#[test]
+fn upstream_send_stall_timeout_env_override_parses_and_clamps() {
+    assert_eq!(
+        resolve_upstream_send_stall_timeout(None),
+        Duration::from_secs(30)
+    );
+    assert_eq!(
+        resolve_upstream_send_stall_timeout(Some("90")),
+        Duration::from_secs(90)
+    );
+    assert_eq!(
+        resolve_upstream_send_stall_timeout(Some(" 120 ")),
+        Duration::from_secs(120)
+    );
+    assert_eq!(
+        resolve_upstream_send_stall_timeout(Some("1")),
+        Duration::from_secs(5)
+    );
+    assert_eq!(
+        resolve_upstream_send_stall_timeout(Some("99999")),
+        Duration::from_secs(3_600)
+    );
+    assert_eq!(
+        resolve_upstream_send_stall_timeout(Some("0")),
+        Duration::from_secs(30)
+    );
+    assert_eq!(
+        resolve_upstream_send_stall_timeout(Some("not-a-number")),
+        Duration::from_secs(30)
+    );
 }
 
 mod lifecycle;

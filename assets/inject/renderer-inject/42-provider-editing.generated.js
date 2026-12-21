@@ -126,6 +126,11 @@ var codexPlusProviderEditing = (() => {
     withGeneratedRelayFiles: () => withGeneratedRelayFiles
   });
 
+  // apps/codex-plus-manager/src/compat-toggle-options.ts
+  function imageCompressionForProtocol(mode, protocol) {
+    return mode === "history" && protocol && protocol !== "responses" ? false : mode ?? false;
+  }
+
   // scripts/provider-editing-i18n-shim.mjs
   function t(zh) {
     const translate = globalThis.__codexPlusTranslateText;
@@ -190,28 +195,35 @@ var codexPlusProviderEditing = (() => {
   function profileHasModelRoutes(routes) {
     return (routes ?? []).some((route) => route.model.trim() !== "" && route.targetRelayId.trim() !== "");
   }
-  function profileRequiresLocalProxy(profile) {
-    if (profile.relayMode === "aggregate" || profile.aggregate) return true;
-    if (profile.relayMode === "official" && !profile.officialMixApiKey) return false;
-    if (profile.protocol !== "responses") return true;
-    if (profileHasModelRoutes(profile.modelRoutes)) return true;
-    if (profile.relayMode === "pureApi" && profile.noAuth) return true;
-    if (profile.webSearchHistoryCompat) return true;
-    if (profile.localCompactionPromptAtEnd === true) return true;
-    if (profile.stripImageGenerationTool === true) return true;
-    if (profile.relayMode === "pureApi" && profile.pureApiImageGeneration === true) return true;
-    if (profile.stripResponsesImageDetail === true) return true;
-    if (profile.stripResponsesOutputEncryptedContent === true) return true;
-    if (profile.imageCompress === true) return true;
-    if (profile.zstdRequestCompression === true) return true;
-    if (profile.autoReviewModel?.trim()) return true;
-    if (profile.strictResponsesReasoning === true) return true;
+  function localProxyReasons(profile, legacyProxy = false) {
+    if (isAggregateRelayProfile(profile)) return ["聚合供应商"];
+    if (profile.relayMode === "official" && !profile.officialMixApiKey) return [];
+    const reasons = [];
+    if (legacyProxy) reasons.push("旧版独立代理");
+    if (profile.sessionProvider === "openai") reasons.push("OpenAI 会话身份");
+    if (profile.protocol !== "responses") reasons.push("协议转换");
+    if (profileHasModelRoutes(profile.modelRoutes)) reasons.push("模型路由");
+    if (profile.relayMode === "pureApi" && profile.noAuth) reasons.push("免 Key 转发");
+    if (profile.webSearchHistoryCompat) reasons.push("联网搜索历史兼容");
+    if (profile.localCompactionPromptAtEnd === true) reasons.push("压缩提示词后置");
+    if (profile.stripImageGenerationTool === true) reasons.push("移除生图工具");
+    if (profile.relayMode === "pureApi" && profile.pureApiImageGeneration === true) reasons.push("纯 API 原生生图");
+    if (profile.stripResponsesImageDetail === true) reasons.push("移除图片 detail");
+    if (profile.stripResponsesOutputEncryptedContent === true) reasons.push("移除 encrypted_content");
+    if (profile.imageCompress === true || profile.imageCompress === "history" && profile.protocol === "responses") reasons.push("大图压缩");
+    if (profile.zstdRequestCompression === true) reasons.push("Zstd 请求体压缩");
+    if (profile.autoReviewModel?.trim()) reasons.push("自动审批模型");
+    if (profile.strictResponsesReasoning === true) reasons.push("严格推理兼容");
+    if (!profile.modelMetadata?.includes("codex_plus_reasoning_parameters")) return reasons;
     try {
       const metadata = JSON.parse(profile.modelMetadata || "{}");
-      if (Object.values(metadata).some((entry) => entry?.codex_plus_reasoning_parameters === "omit" || entry?.codex_plus_reasoning_parameters === "passthrough")) return true;
+      if (Object.values(metadata).some((entry) => entry?.codex_plus_reasoning_parameters === "omit" || entry?.codex_plus_reasoning_parameters === "passthrough")) reasons.push("逐模型推理参数");
     } catch {
     }
-    return false;
+    return reasons;
+  }
+  function profileRequiresLocalProxy(profile) {
+    return localProxyReasons(profile).length > 0;
   }
   function isAggregateRelayProfile(profile) {
     return isAggregateProfile(profile);
@@ -341,7 +353,7 @@ var codexPlusProviderEditing = (() => {
     return profile.stripResponsesOutputEncryptedContent === true && profile.protocol === "responses" && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
   }
   function imageCompressEnabled(profile) {
-    return profile.imageCompress === true && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
+    return (profile.imageCompress === true || profile.imageCompress === "history" && profile.protocol === "responses") && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
   }
   function zstdRequestCompressionEnabled(profile) {
     return profile.zstdRequestCompression === true && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
@@ -1749,7 +1761,7 @@ ${key} = ${value}`]);
       stripImageGenerationTool: profile.stripImageGenerationTool === true,
       stripResponsesImageDetail: profile.stripResponsesImageDetail === true,
       stripResponsesOutputEncryptedContent: profile.stripResponsesOutputEncryptedContent === true,
-      imageCompress: profile.imageCompress === true,
+      imageCompress: imageCompressionForProtocol(profile.imageCompress, profile.protocol),
       zstdRequestCompression: profile.zstdRequestCompression === true,
       compactionModel: profile.compactionModel?.trim() || "",
       disableToolSearch: profile.disableToolSearch === true,
@@ -1823,6 +1835,7 @@ ${key} = ${value}`]);
     groupModeLabel: () => groupModeLabel,
     groupModelId: () => groupModelId,
     groupOwner: () => groupOwner,
+    groupShareConflict: () => groupShareConflict,
     groupStickyDescription: () => groupStickyDescription,
     groupStickyLabel: () => groupStickyLabel,
     groupsForAgent: () => groupsForAgent,
@@ -1834,6 +1847,7 @@ ${key} = ${value}`]);
     keyLabel: () => keyLabel,
     maskAccountName: () => maskAccountName,
     maskAccountText: () => maskAccountText,
+    matchesGatewayAgent: () => matchesGatewayAgent,
     memberLabel: () => memberLabel,
     memberStatus: () => memberStatus,
     memberTarget: () => memberTarget,
@@ -1842,6 +1856,7 @@ ${key} = ${value}`]);
     modelDisplay: () => modelDisplay,
     modelRoutable: () => modelRoutable,
     niceCeiling: () => niceCeiling,
+    orderGatewayAgents: () => orderGatewayAgents,
     orderGroupMembers: () => orderGroupMembers,
     ownPickerSection: () => ownPickerSection,
     parseCompactionNote: () => parseCompactionNote,
@@ -1861,6 +1876,7 @@ ${key} = ${value}`]);
     prettyModelName: () => prettyModelName,
     priceFromDraft: () => priceFromDraft,
     protocolLabel: () => protocolLabel,
+    providerDisplayName: () => providerDisplayName,
     providerDraftFromEntry: () => providerDraftFromEntry,
     providerDraftFromPreset: () => providerDraftFromPreset,
     providerEnabled: () => providerEnabled,
@@ -1877,6 +1893,7 @@ ${key} = ${value}`]);
     relayFilterArgs: () => relayFilterArgs,
     relayFilterFromFocus: () => relayFilterFromFocus,
     rememberAgentNames: () => rememberAgentNames,
+    rememberGatewayAgentOrder: () => rememberGatewayAgentOrder,
     routeNarrative: () => routeNarrative,
     servingProviders: () => servingProviders,
     shortDate: () => shortDate,
@@ -1892,7 +1909,7 @@ ${key} = ${value}`]);
     toggleFavoriteModel: () => toggleFavoriteModel,
     unlistedModels: () => unlistedModels,
     usageDayStats: () => usageDayStats,
-    usageRangeStart: () => usageRangeStart,
+    usageRangeBounds: () => usageRangeBounds,
     validateDraft: () => validateDraft,
     validateProviderDraft: () => validateProviderDraft,
     visibleOwnModels: () => visibleOwnModels
@@ -2207,6 +2224,18 @@ ${key} = ${value}`]);
     const found = list.find((key) => key.id === keyId) ?? (keyId === "primary" && list.length === 1 ? list[0] : void 0);
     return found ? found.name?.trim() || found.masked : keyId;
   }
+  function groupShareConflict(views, owner, id, name, targets) {
+    for (const view of views) {
+      if (view.agent !== owner && !targets.includes(view.agent)) continue;
+      for (const group of view.groups) {
+        if (id && group.id === id && (view.agent === owner || view.sharedFrom?.[id] === owner)) continue;
+        if (view.agent === owner && !targets.length && !group.sharedWith?.length) continue;
+        if (id && group.id.toLowerCase() === id.toLowerCase() || group.name.trim().toLowerCase() === name.trim().toLowerCase()) {
+          return { agent: view.name, group };
+        }
+      }
+    }
+  }
   function canReorderGroupMembers({ mode, members }) {
     return (mode === "inOrder" || mode === "rotate") && members.length > 1;
   }
@@ -2239,6 +2268,11 @@ ${count + 1}`;
       ordered.push(...remaining.splice(index, 1));
     }
     return ordered;
+  }
+  function matchesGatewayAgent(agent, text) {
+    const normalize = (value) => value.toLowerCase().replace(/[\s._-]+/g, "");
+    const query = normalize(text);
+    return !query || normalize(agent.agent).includes(query) || normalize(agent.name).includes(query);
   }
   function imageModelLabel(model, vendorPicks) {
     return vendorPicks ? "GPT Image" : model;
@@ -2275,6 +2309,9 @@ ${count + 1}`;
       memoryConsolidationTarget: source.memoryConsolidationTarget,
       contextWindow: source.contextWindow ? String(source.contextWindow) : "",
       claudeEnableEffort: source.claudeEnableEffort,
+      claudeModelPicker: source.claudeModelPicker === true,
+      claudeAutoModeModel: source.claudeAutoModeModel ?? "",
+      claudeAutoModeTarget: source.claudeAutoModeTarget,
       poolExclude: [...source.poolExclude ?? []],
       autoJoinProviders: source.autoJoinProviders !== false
     };
@@ -2374,6 +2411,9 @@ ${count + 1}`;
       memoryConsolidationTarget: draft.memoryConsolidationTarget,
       contextWindow: window && Number.isFinite(window) ? window : null,
       claudeEnableEffort: draft.claudeEnableEffort,
+      claudeModelPicker: draft.claudeModelPicker,
+      claudeAutoModeModel: draft.claudeAutoModeModel.trim(),
+      claudeAutoModeTarget: draft.claudeAutoModeTarget,
       poolExclude: [...draft.poolExclude],
       autoJoinProviders: draft.autoJoinProviders
     };
@@ -2537,8 +2577,17 @@ ${count + 1}`;
   var GATEWAY_CLAUDE_PROVIDER_ID = "codex-plus-gateway";
   var GATEWAY_AGENT_NAMES = { claude: "Claude Code", grok: "Grok", codex: "Codex" };
   var BUILTIN_GATEWAY_AGENTS = ["codex", "claude", "grok"];
+  var agentDisplayOrder = /* @__PURE__ */ new Map();
+  function rememberGatewayAgentOrder(ids) {
+    agentDisplayOrder = new Map(ids.map((id, index) => [id, index]));
+  }
+  function orderGatewayAgents(agents) {
+    if (!agentDisplayOrder.size) return agents;
+    const rank = (item) => ("enabled" in item ? item.enabled : item.connected) ? agentDisplayOrder.get(item.agent) ?? agentDisplayOrder.size : agentDisplayOrder.size + 1;
+    return [...agents].sort((a, b) => rank(a) - rank(b));
+  }
   function glanceAgents(agents) {
-    return (agents ?? []).filter((agent) => agent.enabled || BUILTIN_GATEWAY_AGENTS.includes(agent.agent));
+    return orderGatewayAgents((agents ?? []).filter((agent) => agent.enabled || BUILTIN_GATEWAY_AGENTS.includes(agent.agent)));
   }
   function agentName(agent) {
     return GATEWAY_AGENT_NAMES[agent] ?? agent;
@@ -2613,6 +2662,13 @@ ${count + 1}`;
     const key = model.trim().toLowerCase();
     const found = (groups) => groups.find((group) => groupModelId(group.id).toLowerCase() === key)?.name;
     return found(payload?.groups ?? []) ?? found(allGroups(payload));
+  }
+  function providerDisplayName(payload, relayId) {
+    const id = relayId?.trim();
+    if (!id) return void 0;
+    const provider = payload?.pool.find((entry) => entry.id === id);
+    if (provider?.account || provider?.source?.startsWith("login:")) return void 0;
+    return provider?.name?.trim() || void 0;
   }
   function modelDisplay(payload, model, exclude = [], selection) {
     const title = model.trim() || agentModels(payload, exclude)[0] || "";
@@ -2718,6 +2774,8 @@ ${count + 1}`;
   }
   function groupStickyLabel(sticky) {
     switch (sticky) {
+      case "sessionPersistent":
+        return "整个会话固定（重启保留）";
       case "session":
         return "整个会话固定";
       case "off":
@@ -2728,6 +2786,8 @@ ${count + 1}`;
   }
   function groupStickyDescription(sticky) {
     switch (sticky) {
+      case "sessionPersistent":
+        return "重启后仍优先使用同一成员。上次回答后 24 小时过期，临时顶替最多 10 分钟。仅在本机保存会话摘要标识、组和成员信息，不保存密钥。";
       case "session":
         return "同一会话一直先试上次回答的成员，它答不了才换，最省缓存。";
       case "off":
@@ -2921,7 +2981,7 @@ ${count + 1}`;
     return lines;
   }
   function connectedAgents(payload) {
-    return (payload?.agents ?? []).filter((view) => view.enabled).map((view) => view.agent);
+    return orderGatewayAgents((payload?.agents ?? []).filter((view) => view.enabled)).map((view) => view.agent);
   }
   function modelDispatch(payload) {
     const connected = connectedAgents(payload);
@@ -3058,7 +3118,7 @@ ${count + 1}`;
     const target = normalizeUrl(preset.baseUrl);
     return Boolean(payload?.pool.some((entry) => entry.source === `preset:${preset.key}` || normalizeUrl(entry.baseUrl) === target));
   }
-  var NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, stripResponsesOutputEncryptedContent: false, imageCompress: false, zstdRequestCompression: false, disableToolSearch: false, multiAgent: "", compactionModel: "" };
+  var NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, stripResponsesOutputEncryptedContent: false, imageCompress: false, zstdRequestCompression: false, disableToolSearch: false, localCompactionPromptAtEnd: false, multiAgent: "", compactionModel: "" };
   function providerDraftFromPreset(preset) {
     if (!preset) return { name: "", baseUrl: "", keys: "", protocol: "chatCompletions", model: "", modelList: "", ...NO_PRICE };
     return {
@@ -3088,9 +3148,10 @@ ${count + 1}`;
       subscriptionPolicy: entry.subscriptionPolicy == null ? entry.subscriptionPolicy : normalizeSubscriptionPolicy(entry.subscriptionPolicy),
       stripResponsesImageDetail: entry.stripResponsesImageDetail === true,
       stripResponsesOutputEncryptedContent: entry.stripResponsesOutputEncryptedContent === true,
-      imageCompress: entry.imageCompress === true,
+      imageCompress: entry.imageCompress ?? false,
       zstdRequestCompression: entry.zstdRequestCompression === true,
       disableToolSearch: entry.disableToolSearch === true,
+      localCompactionPromptAtEnd: entry.localCompactionPromptAtEnd === true,
       multiAgent: entry.multiAgent === "v1" || entry.multiAgent === "v2" ? entry.multiAgent : "",
       compactionModel: entry.compactionModel?.trim() ?? "",
       customHeaders: providerHeaderRows(entry.customHeaders)
@@ -3111,9 +3172,10 @@ ${count + 1}`;
       ...draft.subscriptionPolicy !== void 0 ? { subscriptionPolicy: draft.subscriptionPolicy } : {},
       stripResponsesImageDetail: draft.stripResponsesImageDetail === true,
       stripResponsesOutputEncryptedContent: draft.stripResponsesOutputEncryptedContent === true,
-      imageCompress: draft.imageCompress === true,
+      imageCompress: imageCompressionForProtocol(draft.imageCompress, draft.protocol),
       zstdRequestCompression: draft.zstdRequestCompression === true,
       disableToolSearch: draft.disableToolSearch === true,
+      localCompactionPromptAtEnd: draft.localCompactionPromptAtEnd === true,
       multiAgent: draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : "",
       compactionModel: draft.compactionModel?.trim() ?? "",
       ...draft.customHeaders !== void 0 ? { customHeaders: providerHeaderInputs(draft.customHeaders) } : {}
@@ -3143,12 +3205,10 @@ ${count + 1}`;
     if (!draft.model.trim() && splitModels(draft.modelList).length === 0) return "至少填一个模型";
     return proxyAddressError(draft.proxy) ?? providerHeadersValidationMessage(draft.customHeaders ?? []);
   }
-  function usageRangeStart(range, now = /* @__PURE__ */ new Date()) {
-    const days = range === "today" ? 1 : range === "7d" ? 7 : range === "30d" ? 30 : 0;
-    if (!days) return void 0;
-    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    start.setDate(start.getDate() - (days - 1));
-    return start.getTime();
+  function usageRangeBounds(range, now = /* @__PURE__ */ new Date()) {
+    const days = { today: 1, yesterday: 2, "7d": 7, "30d": 30, all: 0 }[range];
+    const midnight = (offset) => new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset).getTime();
+    return { sinceMs: days ? midnight(1 - days) : null, untilMs: range === "yesterday" ? midnight(0) : null };
   }
   function relayFilterFromFocus(focus) {
     if (focus.relayUnknown) return { id: "", label: focus.relayLabel || "", unknown: true };
@@ -3474,6 +3534,7 @@ ${count + 1}`;
       endpoint_host_mismatch: "主机与本地服务配置不符",
       endpoint_port_mismatch: "端口与本地服务配置不符",
       endpoint_path_mismatch: "路径与本地服务配置不符",
+      workspace_backend_stale: "工作区仍指向已停用的虚拟账号服务，请重新接入后重启 Codex",
       selection_changed: "当前供应商或模型已改变",
       managed_config_changed: "托管配置已改变"
     };

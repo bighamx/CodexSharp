@@ -370,21 +370,86 @@
       .codex-plus-backend-indicator[data-status="failed"] { background: var(--codex-plus-danger); }
       .codex-plus-backend-indicator[data-status="checking"] { background: var(--codex-plus-warning); }
       .codex-plus-backend-indicator[data-status="degraded"] { background: var(--codex-plus-warning); }
+      .codex-plus-project-index {
+        margin-inline: var(--padding-row-x, 8px); font-size: 13px; color: var(--color-text-primary, inherit);
+        -webkit-app-region: no-drag;
+      }
+      .codex-plus-project-index button {
+        display: block; height: var(--height-token-row, 30px); padding-inline: 8px;
+        border-radius: var(--radius-row, 10px); text-align: start; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      }
+      .codex-plus-project-index button:hover { background: var(--color-token-list-hover-background, var(--codex-plus-bg-selected)); }
+      .cpp-index-row { display: flex; align-items: center; min-width: 0; }
+      .cpp-index-row > button:first-child { flex: 1; min-width: 0; }
+      .cpp-index-row > button:not(:first-child) { width: 28px; color: var(--color-text-tertiary, inherit); padding: 0; text-align:center; }
+      .cpp-index-row[data-marked="true"] { color: var(--color-text-accent, light-dark(#0169cc,#339cff)); font-weight: 500; }
+      .cpp-index-row[data-marked="true"] > button:last-child { color: inherit; }
+      .codex-plus-project-index > .cpp-index-row:first-child, .cpp-index-hint { color: var(--color-text-tertiary, inherit); font-size: 13px; }
+      .cpp-index-items { max-height: min(38vh, 360px); overflow-y: auto; overscroll-behavior: contain; }
+      .cpp-index-items > button, .cpp-index-choices > button { padding-inline-start: 25px; width: 100%; }
+      .cpp-index-hint { padding: 6px 8px; }
+      .cpp-index-search { box-sizing: border-box; width: 100%; min-width: 0; height: var(--height-token-row,30px); margin-block: 3px; padding-inline: 8px; border-radius: 8px; background: var(--color-token-list-hover-background,var(--codex-plus-bg-selected)); }
+      .codex-plus-quota {
+        display: grid; grid-template-columns: auto minmax(16px, 1fr) auto auto; align-items: center;
+        flex: 0 0 auto; gap: 1px 8px; margin: 2px 8px; padding: 4px 8px; border-radius: 8px;
+        font-size: 12px; color: var(--color-text-secondary, inherit); font-variant-numeric: tabular-nums;
+        line-height: 18px; white-space: nowrap; -webkit-app-region: no-drag;
+      }
+      .codex-plus-quota[data-compact="true"] { display: flex; gap: 6px; align-items: center; justify-content: center; white-space: nowrap; }
+      .codex-plus-quota[data-compact="true"] > span:nth-child(3) { border-inline-start: 1px solid var(--codex-plus-border); padding-inline-start: 7px; }
+      .codex-plus-quota[data-slot="toolbar"] { margin: 0; height: 28px; max-width: 200px; overflow: hidden; }
+      .codex-plus-quota[data-slot="composer"] { width: min(100%, 260px); margin: 4px auto 0; }
+      .codex-plus-quota [data-low="true"] { color: var(--color-text-warning, var(--color-text-primary, currentColor)); font-weight: 600; }
+      .codex-plus-quota-options[hidden] { display: none; }
+      .codex-plus-quota:hover { background: var(--color-token-list-hover-background, var(--codex-plus-bg-selected)); }
+      .codex-plus-quota[data-compact="false"] > :nth-child(4n) { color: var(--color-text-tertiary, inherit); text-align: end; }
+      .codex-plus-quota-track { height: 4px; border-radius: 4px; background: var(--color-border-subtle, var(--codex-plus-border)); }
+      .codex-plus-quota-track span { display: block; height: 100%; border-radius: inherit; background: var(--color-text-accent, light-dark(#0169cc, #339cff)); }
+      @media (forced-colors: active) { .codex-plus-quota-track span { forced-color-adjust: none; background: Highlight; } }
       #${codexPlusSidebarNavId} {
         position: relative;
         flex: 0 0 auto;
+        display: flex;
+        flex-direction: column;
       }
+      #${codexPlusSidebarNavId} button[hidden] { display: none; }
+      [data-codex-plus-customize] > div:hover, [data-codex-plus-more]:hover {
+        background: var(--color-secondary-ghost-hover, var(--codex-plus-bg-selected));
+      }
+      button[data-codex-plus-more] {
+        display: flex; justify-content: flex-start; align-items: center; width: 100%; text-align: start;
+        padding-inline-start: var(--plus-menu-inset, 12px);
+      }
+      button[data-codex-plus-more] > span {
+        display: flex; flex: 1; justify-content: flex-start; gap: var(--plus-menu-gap, 8px);
+      }
+      .sidebar-navigation[style*="--codex-plus-sidebar-rows"]:has([data-codex-plus-customize]) {
+        --sidebar-customization-row-count: var(--codex-plus-sidebar-rows) !important;
+      }
+      [data-codex-plus-customize] { flex: none; border-top: 1px solid var(--codex-plus-border); }
+      [data-codex-plus-customize] > div {
+        display: flex; border-radius: var(--radius-row, 10px); height: var(--height-token-row, 30px);
+      }
+      [data-codex-plus-customize] [role="checkbox"]::before {
+        content: ""; width: 15px; height: 15px; border-radius: 50%; border: 1px solid currentColor; opacity: .6;
+      }
+      [data-codex-plus-customize] [aria-checked="true"]::before {
+        content: "✓"; background: var(--color-text-accent, Highlight); color: white;
+        border: none; text-align: center; line-height: 15px; opacity: 1;
+      }
+      [data-codex-plus-customize] button + button { width: 24px; cursor: grab; touch-action: none; }
+      :is([data-codex-plus-customize], [data-codex-plus-more]) .codex-plus-sidebar-nav-icon svg { width: 16px; height: 16px; }
       #${codexPlusSidebarNavId} .codex-plus-sidebar-nav-icon {
-        width: 20px;
-        height: 20px;
-        flex: 0 0 20px;
+        width: var(--icon-leading-size, 16px);
+        height: var(--icon-leading-size, 16px);
+        flex: 0 0 var(--icon-leading-size, 16px);
         display: inline-flex;
         align-items: center;
         justify-content: center;
       }
-      #${codexPlusSidebarNavId} .codex-plus-sidebar-nav-icon svg {
-        width: 19px;
-        height: 19px;
+      #${codexPlusSidebarNavId} .codex-plus-sidebar-nav-icon :is(svg, .codex-plus-ext-icon) {
+        width: 100%;
+        height: 100%;
         display: block;
       }
       #${codexPlusSidebarNavId} .codex-plus-sidebar-nav-status {
@@ -401,10 +466,10 @@
       }
       #${codexPlusSidebarNavId} .codex-plus-sidebar-nav-status[data-status="failed"] { background: var(--codex-plus-danger, #dc2626); }
       #${codexPlusSidebarNavId} .codex-plus-sidebar-nav-status[data-status="checking"] { background: var(--codex-plus-warning, #d97706); }
-      #${codexPlusSidebarNavId} button[data-active="true"] {
-        background: var(--codex-plus-bg-selected);
-        color: var(--codex-plus-text);
-      }
+      #${codexPlusSidebarNavId} button:hover { background: var(--color-secondary-ghost-hover, var(--codex-plus-bg-selected)); }
+      #${codexPlusSidebarNavId} button[data-active="true"] { background: var(--codex-plus-bg-selected); color: var(--codex-plus-text); }
+      html[data-codex-plus-page-open] [data-sidebar-primary-navigation] .sidebar-item[aria-current="page"]:not([data-codex-plus-sidebar-nav] *, :hover, [aria-expanded="true"])
+        { background-color: transparent !important; }
       /* 插件页「公开」页签的本机分类标题：点了看这一类的全部（选择器与 62-plugin-market-adapter 的 codexPlusPluginCategoryTitle 一致）。 */
       html[data-codex-plus-plugin-categories] section[id^="plugins-"]:not([id^="plugins-marketplace-"], #plugins-created-by-you, #plugins-shared-with-you) > [data-slot="section-header"] > h2:not(:has(*)) { cursor: pointer; }
       html[data-codex-plus-plugin-categories] section[id^="plugins-"]:not([id^="plugins-marketplace-"], #plugins-created-by-you, #plugins-shared-with-you) > [data-slot="section-header"] > h2:not(:has(*))::after {
@@ -730,20 +795,20 @@
         position: relative;
       }
       [data-codex-plus-rail] .codex-plus-rail-icon {
-        width: 20px;
-        height: 20px;
+        width: var(--codex-plus-rail-icon-size, 20px);
+        height: var(--codex-plus-rail-icon-size, 20px);
         display: inline-flex;
         align-items: center;
         justify-content: center;
       }
       [data-codex-plus-rail] .codex-plus-rail-icon svg {
-        width: 19px;
-        height: 19px;
+        width: var(--codex-plus-rail-icon-size, 19px);
+        height: var(--codex-plus-rail-icon-size, 19px);
         display: block;
       }
       [data-codex-plus-rail] .codex-plus-rail-icon .codex-plus-rail-logo {
-        width: 20px;
-        height: 20px;
+        width: var(--codex-plus-rail-icon-size, 20px);
+        height: var(--codex-plus-rail-icon-size, 20px);
         display: block;
         pointer-events: none;
         user-select: none;
@@ -2239,6 +2304,16 @@
       .codex-plus-remote-page .codex-plus-row > :not(:first-child) { max-width: 60%; }
       .codex-plus-remote-controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; }
       .codex-plus-remote-controls .codex-plus-action-button { padding: 0 12px; white-space: nowrap; }
+      .codex-plus-remote-page .codex-plus-remote-controls:has([data-codex-remote-action="openBrowser"]) { flex-shrink: 0; }
+      /* 配对权限和生成按钮放在同一操作区，不让说明文字挤成窄列。 */
+      .codex-plus-remote-page .codex-plus-settings [data-codex-remote-pair-row] {
+        flex-direction: column; align-items: stretch; gap: 12px;
+      }
+      .codex-plus-remote-page .codex-plus-settings [data-codex-remote-pair-row] > .codex-plus-remote-controls {
+        max-width: 100%; justify-content: space-between;
+      }
+      .codex-plus-remote-page .codex-plus-remote-segmented { max-width: 100%; flex-wrap: wrap; }
+      .codex-plus-remote-page .codex-plus-remote-segmented button { flex: 1 0 auto; }
       .codex-plus-remote-banner { margin: -24px 0 24px; padding: 8px 12px; border-radius: 8px; font-size: 13px; line-height: 18px;
         background: var(--codex-plus-bg-elevated, var(--codex-plus-bg-hover)); color: var(--codex-plus-text-secondary); }
       .codex-plus-remote-banner[data-tone="warn"] { color: var(--codex-plus-warning); }
@@ -2268,6 +2343,7 @@
       .codex-plus-skin-toolbar-actions, .codex-plus-skin-editor-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
       .codex-plus-skin-inline { display: inline-flex; flex-wrap: nowrap; align-items: center; gap: 10px; flex-shrink: 0; white-space: nowrap; }
       .codex-plus-skin .codex-plus-action-button { display: inline-flex; align-items: center; justify-content: center; white-space: nowrap; }
+      .codex-plus-skin .codex-plus-row .codex-plus-action-button { padding: 0 8px; }
       .codex-plus-skin .codex-plus-action-button[data-primary="true"]:not(:disabled) { background: var(--codex-plus-text); color: var(--codex-plus-bg-primary); border-color: transparent; }
       .codex-plus-skin .codex-plus-action-button[data-danger="true"]:not(:disabled) { color: var(--codex-plus-danger, #dc2626); }
       .codex-plus-skin .codex-plus-action-button:disabled { opacity: .5; cursor: default; }

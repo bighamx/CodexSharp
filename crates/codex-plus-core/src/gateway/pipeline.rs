@@ -308,6 +308,15 @@ async fn open_candidates(
                 last_error = Some(error);
                 continue;
             }
+            // 此时已完成故障转移、Key 选择和按模型切换协议。只改本次转发的副本。
+            prepared.relay.local_compaction_prompt_at_end &= plan.agent == crate::tools::ToolId::Codex
+                && prepared.relay.relay_mode == crate::settings::RelayMode::PureApi
+                && prepared.relay.protocol == RelayProtocol::Responses
+                && !prepared.relay.uses_no_auth()
+                && !prepared.relay.api_key.trim().is_empty()
+                && crate::gateway::accounts::relay_account_kind(&prepared.relay).is_none()
+                && !crate::official_login::member_uses_official_login_transport(&prepared.relay)
+                && !crate::extension_gateway::builtin_replaced("builtin:auth-headers");
             let candidate = &prepared;
             let busy = recorder.begin(candidate);
             let started = Instant::now();
@@ -392,6 +401,11 @@ async fn open_candidates(
                     if let GatewayUpstream::Pipeline(response) = &upstream
                         && let Some(inner) = &response.request_trace
                     {
+                        if inner.upstream_model_bound && super::copilot_auto::is_alias(&trace.upstream_model)
+                            && crate::gateway::accounts::relay_account_kind(&candidate.relay).as_deref() == Some("copilot")
+                        {
+                            trace.upstream_model.clone_from(&inner.upstream_model);
+                        }
                         trace.wire_api = inner.wire_api.clone();
                         trace.first_output_at_ms = inner.first_output_at_ms;
                         trace.auto_retries = inner.auto_retries;
@@ -549,6 +563,7 @@ struct StreamWatch {
     disable_on_auth_error: bool,
     key_conversation: Option<String>,
     group: Option<(String, String)>,
+    persistent_agent: Option<crate::tools::ToolId>,
     since: Instant,
 }
 
@@ -590,6 +605,7 @@ fn watch_stream(
             key_conversation: key_conversation.map(str::to_string),
             group,
             since: now,
+            persistent_agent: plan.persistent_sticky.then(|| plan.agent.clone()),
         },
     );
 }
@@ -645,12 +661,15 @@ pub(crate) fn settle_stream(live_request_id: &str, success: bool, stream_outcome
         key_pool::unpin_conversation(&watch.key, conversation);
     }
     if let Some((group, conversation)) = &watch.group {
-        crate::gateway::route::forget_answer(
-            group,
-            conversation,
-            &watch.key.relay_id,
-            &watch.upstream_model,
-        );
+        if let Some(agent) = &watch.persistent_agent {
+            crate::gateway::route::sticky_store::forget(
+                agent, group, conversation, &watch.key.relay_id, &watch.upstream_model,
+            );
+        } else {
+            crate::gateway::route::forget_answer(
+                group, conversation, &watch.key.relay_id, &watch.upstream_model,
+            );
+        }
     }
     let _ = crate::diagnostic_log::append_diagnostic_log(
         "gateway.stream_cut_off",
@@ -860,7 +879,32 @@ async fn attempt_pipeline(
     has_more: bool,
     cache_session: Option<&str>,
 ) -> Result<Attempt, AttemptError> {
+    let mut response = send_pipeline(settings, candidate, request, has_more, cache_session).await?;
+    if response.is_success() {
+        return Ok(Attempt::Success(GatewayUpstream::Pipeline(response)));
+    }
+    let class = buffer_failure(&mut response).await;
+    response.response = None;
+    Ok(Attempt::Failed {
+        upstream: GatewayUpstream::Pipeline(response),
+        class,
+    })
+}
+
+async fn send_pipeline(
+    settings: &BackendSettings,
+    candidate: &GatewayCandidate,
+    request: &GatewayRequest<'_>,
+    has_more: bool,
+    cache_session: Option<&str>,
+) -> Result<UpstreamProxyResponse, AttemptError> {
+    let auto = super::copilot_auto::resolve(candidate, &request.responses_body)
+        .await.map_err(AttemptError::Transport)?;
+    let candidate = auto.as_ref().unwrap_or(candidate);
     let mut body = request.responses_body.clone();
+    if auto.is_some() {
+        body["model"] = Value::String(candidate.upstream_model.clone());
+    }
     if candidate.relay.protocol == RelayProtocol::Responses {
         anthropic_inbound::strip_unreplayable_reasoning(&mut body);
     }
@@ -986,7 +1030,7 @@ async fn attempt_pipeline(
             has_more_candidates: has_more,
         }),
     };
-    let mut response = match Box::pin(
+    let response = match Box::pin(
         crate::protocol_proxy::open_responses_proxy_request_for_relay(
             &body,
             settings.clone(),
@@ -1003,9 +1047,10 @@ async fn attempt_pipeline(
         Err(error) if is_request_rejection(&error) => return Err(AttemptError::Fatal(error)),
         Err(error) => return Err(AttemptError::Transport(error)),
     };
-    if response.is_success() {
-        return Ok(Attempt::Success(GatewayUpstream::Pipeline(response)));
-    }
+    Ok(response)
+}
+
+async fn buffer_failure(response: &mut UpstreamProxyResponse) -> FailureClass {
     let headers = response
         .response
         .as_ref()
@@ -1018,13 +1063,9 @@ async fn attempt_pipeline(
         None => response.read_body().await.unwrap_or_default(),
     };
     let class = key_pool::classify_failure(response.status_code, &headers, &body);
-    response.response = None;
     response.stream_prefix.clear();
     response.buffered_body = Some(body);
-    Ok(Attempt::Failed {
-        upstream: GatewayUpstream::Pipeline(response),
-        class,
-    })
+    class
 }
 
 /// 只发一次、只发给这个候选（共享供应商的「测试」用，见 [`crate::gateway::probe`]）。
@@ -1046,15 +1087,14 @@ pub(crate) async fn attempt_once(
             .context("读取本地服务额度策略失败")?;
         crate::gateway::quota::dispatch_decision(&gateway, &candidate.relay)?;
     }
-    let upstream = match attempt_pipeline(settings, candidate, request, false, None).await {
-        Ok(Attempt::Success(upstream)) => (upstream, None),
-        Ok(Attempt::Failed { upstream, class }) => (upstream, Some(class)),
-        Err(AttemptError::Fatal(error) | AttemptError::Transport(error)) => return Err(error),
-    };
-    match upstream {
-        (GatewayUpstream::Pipeline(response), class) => Ok((response, class)),
-        _ => anyhow::bail!("测试请求只走协议代理链路"),
-    }
+    let mut response = send_pipeline(settings, candidate, request, false, None)
+        .await
+        .map_err(|e| match e {
+            AttemptError::Fatal(error) | AttemptError::Transport(error) => error,
+        })?;
+    // 单次测试即使收到 400 也需要读取模型响应头，错误正文仍从缓冲区读取。
+    let class = if response.is_success() { None } else { Some(buffer_failure(&mut response).await) };
+    Ok((response, class))
 }
 
 /// ChatGPT 后端的响应头带着这个账号的额度，顺手记下（模型组「额度优先」、共享供应商显示用）。
@@ -1162,9 +1202,7 @@ async fn attempt_native(
     let client = crate::http_client::protocol_proxy_client_for_relay(&user_agent, &relay)
         .map_err(AttemptError::Fatal)?;
     let build_native_request = |use_zstd: bool| {
-        let mut builder = client
-            .post(&endpoint)
-            .header(reqwest::header::CONTENT_TYPE, "application/json");
+        let mut builder = client.post(&endpoint);
         builder = crate::relay_headers::apply_for_protocol(builder, relay);
         let custom_beta = relay
             .custom_headers
@@ -1192,6 +1230,20 @@ async fn attempt_native(
         )
     };
     let (builder, compressed) = build_native_request(relay.compresses_zstd_request_body());
+    if crate::gateway::capture::is_enabled()
+        && let Some(id) = request.live_request_id
+        && let Ok(bytes) = serde_json::to_vec(&body)
+    {
+        crate::gateway::capture::record_outbound(
+            id,
+            &endpoint,
+            "anthropic",
+            &relay.id,
+            &relay.name,
+            &candidate.upstream_model,
+            &bytes,
+        );
+    }
     let mut response = match crate::protocol_proxy::send_upstream_request_for_responses(
         builder,
         request.is_stream,
@@ -1455,6 +1507,7 @@ mod stream_watch_tests {
                 key_conversation: Some("conv".to_string()),
                 group: None,
                 since: Instant::now(),
+                persistent_agent: None,
             },
         );
         key

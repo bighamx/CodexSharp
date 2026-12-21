@@ -941,6 +941,8 @@ describe("renderer injection header compatibility", () => {
   it("mounts mutually exclusive rail and legacy entries and strips native selection and peek attributes", () => {
     const entries = new Map<string, NavNode>();
     class NavNode {
+      className = "";
+      getAttributeNames() { return [...this.attrs.keys()]; }
       id = "";
       dataset: Record<string, string> = {};
       attrs = new Map<string, string>();
@@ -952,18 +954,20 @@ describe("renderer injection header compatibility", () => {
       getAttribute(key: string) { return this.attrs.get(key); }
       hasAttribute(key: string) { return this.attrs.has(key); }
       removeAttribute(key: string) { this.attrs.delete(key); }
+      closest() { return null; }
       cloneNode() { return Object.assign(new NavNode(), { attrs: new Map(this.attrs) }); }
       querySelector(selector: string): NavNode | undefined { return selector === "button" ? this.child : undefined; }
       querySelectorAll(_selector: string): NavNode[] { return []; }
       addEventListener(type: string, fn: (event: unknown) => void) { if (type === "click") this.click = fn; }
-      appendChild(child: NavNode) { child.parentElement = this; if (child.id) entries.set(child.id, child); else this.child = child; }
+      appendChild(child: NavNode) { child.parentElement = this; if (child.id) entries.set(child.id, child); else this.child ??= child; }
       insertBefore(child: NavNode) { this.appendChild(child); }
       remove() { entries.delete(this.id); }
       getBoundingClientRect() { return { width: 62, height: 600 }; }
     }
     const rail = new NavNode(), sidebar = new NavNode(), plugin = new NavNode(), other = new NavNode();
     rail.setAttribute("data-app-navigation-rail", "");
-    for (const name of ["data-sidebar-destination", "aria-current", "data-slate-sidebar-peek-area", "data-slate-sidebar-peek-product-mode", "title"]) plugin.setAttribute(name, "native");
+    for (const name of ["data-sidebar-destination", "aria-current", "data-slate-sidebar-peek-area", "data-slate-sidebar-peek-product-mode", "title",
+      "id", "data-testid", "data-sidebar-cycle-item", "data-app-action-sidebar-project-create"]) plugin.setAttribute(name, "native");
     plugin.setAttribute("aria-label", "Plugins");
     plugin.parentElement = new NavNode();
     other.setAttribute("aria-label", "New chat");
@@ -981,13 +985,13 @@ describe("renderer injection header compatibility", () => {
     const events: unknown[] = [];
     const api = new Function("document", "HTMLElement", "events", "template", `
       ${rendererSource("installCodexPlusNavigationEntries", "installCodexPlusRailNavigation", "installCodexPlusSidebarNavigation",
-        "detachCodexPlusSidebarNavigation", "removeCodexPlusRailNavigation", "createCodexPlusRailButton",
-        "codexPlusPageIcons", "codexPlusLogoDataUrl", "codexPlusDefaultExtensionIconPath", "codexPlusFoldedPages",
+        "detachCodexPlusSidebarNavigation", "removeCodexPlusRailNavigation", "createCodexPlusRailButton", "codexPlusNavEntryReusable",
+        "codexPlusPageIcons", "codexPlusNavEntrySpecs", "codexPlusRailEntryFlags", "removeHiddenCodexPlusRailEntries", "createCodexPlusSidebarButton", "codexPlusDefaultExtensionIconPath", "codexPlusFoldedPages",
         "setCodexPlusSidebarNavActive", "codexPlusRailSelector", "codexPlusMenuId", "codexPlusPageClass", "selectors", "codexPlusSidebarNavId",
         "codexPlusRailPluginMarketId", "codexPlusSidebarPluginMarketId", "codexPlusRailNavId", "codexPlusRailTasksId", "codexPlusRailSponsorId",
         "codexPlusRailExtensionsId", "codexPlusRailProviderId", "codexPlusRailRemoteId", "codexPlusRailWeixinId", "codexPlusRailPeekSpec",
         "codexPlusExtensionsTab", "codexPlusPageTitle", "escapeHtml")}
-      const codexPlusBackendGeneration = 1, codexPlusBackendStatus = {}, codexPlusSettingsCatalog = {}, codexPlusUserScriptsLoaded = true, codexPlusVersion = "test";
+      const window = { __codexPlusBackendGeneration: 1 }, codexPlusBackendGeneration = 1, codexPlusBackendStatus = {}, codexPlusSettingsCatalog = {}, codexPlusUserScriptsLoaded = true, codexPlusVersion = "test";
       const codexPlusRailTemplateButton = () => template, codexPlusRailPrimaryAnchor = () => null, codexPlusActiveEntry = () => null;
       const syncCodexPlusRailNativeSelection = () => {}, refreshCodexPlusPagePosition = () => {}, attachCodexPlusRailTooltip = () => {};
       const installCodexPlusNavPeek = () => events.push("peek"), refreshCodexPlusRailNavigation = () => events.push("extensions");
@@ -1023,6 +1027,13 @@ describe("renderer injection header compatibility", () => {
     api.peek(ids[0]).pick({ getAttribute: (key: string) => key === "data-codex-plus-settings-nav" ? "tools" : null });
     api.peek(ids[0]).pick({ getAttribute: () => "provider" });
     assert.deepEqual(events.slice(-3), ["home", "tools", "provider"]);
+    const previous = entries.get(ids[0]);
+    plugin.className = "native-after-loading";
+    api.install();
+    const refreshed = entries.get(ids[0]);
+    assert.notEqual(refreshed, previous, "原生模板加载后要恢复实际样式");
+    api.install();
+    assert.equal(entries.get(ids[0]), refreshed, "普通滚动不重建入口");
     assert.equal(api.peek(ids[2]).items, "scripts");
     for (const id of ["remote", "weixin", "sponsor"]) assert.equal(api.peek(`codex-plus-rail-${id}`), null);
     hasRail = false;
@@ -1465,7 +1476,7 @@ let codexPlusUserScripts = { scripts: [] }, codexPlusUserScriptsLoaded = false;
 let codexPlusScriptMarket = { scripts: [], packages: [], loaded: false, loading: false, message: "" };
 let codexPlusExtensionsQuery = "", codexPlusExtensionsFilter = "market", codexPlusExtensionsSelected = null;
 let codexPlusPackageInstalling = "";
-const codexPlusUiIsEnglish = () => false, codexPlusResolveText = (value) => value?.zh || value || "";
+const codexPlusUiIsEnglish = () => false, codexPlusUiWantsTranslation = () => false, codexPlusResolveText = (value) => value?.zh || value || "";
 ${segment(renderer, "  function userScriptStatusLabel(", "  async function uninstallUserScript(")}
 ${segment(renderer, "  function codexPlusExtensionsEntries()", "  const codexPlusAdsUrl =")}
 ${segment(renderer, "  let codexPlusExtensionsDetailTab =", "  // 拓展页的「社区 / 我发布的 / dsh 插件」")}
@@ -4705,7 +4716,7 @@ describe("拓展运行时内核", () => {
 
   it("轻量扫描每轮补齐导航、消息、面板与插槽", () => {
     const calls: string[] = [];
-    const hooks = ["installCodexPlusNavigationEntries", "refreshCodexPlusComposerActions", "refreshCodexPlusMessageSlots",
+    const hooks = ["installCodexPlusNavigationEntries", "installCodexPlusProjectFolderPicker", "refreshCodexPlusComposerActions", "refreshCodexPlusMessageSlots",
       "refreshCodexPlusSidePanels", "refreshCodexPlusUiSlots", "installCodexPlusPageNavigationCloseHandler"];
     const scan = new Function(...hooks, `
       const window = {}, noop = () => {}, runCodexPlusScanSteps = noop, installStyle = noop,
@@ -5800,6 +5811,18 @@ describe("app-server 连接 scope 缓存回退", () => {
     assert.equal(env.waits.length, 1);
     assert.equal(env.state().last, freshScope); // 坏 scope 不会留在缓存里
     assert.notEqual(env.state().last, staleScope);
+  });
+
+  it("冷启动超过两秒后才挂载的界面仍能就绪，持续不可用时停止扫描", async () => {
+    const atom = {};
+    const manager = { forHost: (hostId: string) => ({ hostId }) };
+    const scope = { get: (candidate: unknown) => candidate === atom ? manager : null };
+    const slow = await buildClient({ manager, atom, cachedAtom: atom, scopes: [...Array(6).fill(null), scope] });
+    assert.deepEqual(await slow.client(), { hostId: "local" });
+    assert.ok(slow.waits.reduce((sum, ms) => sum + ms, 0) > 2000);
+    const missing = await buildClient({ manager, atom, scopes: [] });
+    await assert.rejects(missing.client(), /界面还没准备好/);
+    assert.equal(missing.findCalls(), 9);
   });
 
   it("扫不到 manager 原子时回退复用已登记的原生客户端（#3577）", async () => {

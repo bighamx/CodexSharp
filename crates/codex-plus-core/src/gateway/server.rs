@@ -8,6 +8,7 @@
 //! | `POST /gw/grok/v1/responses` | Grok | Responses，复用 Codex 代理的输出链路 |
 //! | `GET /gw/grok/v1/models` | Grok | 模型列表（OpenAI 格式） |
 //! | `POST /gw/codex/v1/responses` | Codex | Responses，同上（保留 ChatGPT 订阅后端的私有事件） |
+//! | `POST /gw/codex/v1/files`、`DELETE /gw/codex/v1/files/{id}` | Codex | 供应商开启 `responsesFiles` 后，显式指定上传供应商或单独确认默认上传目标 |
 //! | `POST /gw/<agent>/v1/images/generations`、`/images/edits` | 任意 | 生图，发给这个 Agent 的「生图模型」（见 [`crate::gateway::images`]） |
 //!
 //! 身份靠路径，鉴权靠网关签发给该 Agent 的本地 token（`x-api-key` 或 `Authorization: Bearer`）。
@@ -108,6 +109,25 @@ async fn write_error(
     Ok(())
 }
 
+async fn write_files_response(
+    stream: &mut tokio::net::TcpStream,
+    result: Result<(u16, Value), (u16, &'static str)>,
+) -> anyhow::Result<()> {
+    let (status, reply) = match result {
+        Ok(reply) => reply,
+        Err((status, message)) => return write_error(stream, &ToolId::Codex, status, message).await,
+    };
+    write_http_response(
+        stream,
+        &crate::protocol_proxy::http_status_line(status),
+        JSON,
+        &serde_json::to_vec(&reply)?,
+    )
+    .await?;
+    stream.shutdown().await?;
+    Ok(())
+}
+
 /// `/gw/*` 的总入口，由 helper 连接处理函数调用。
 pub(crate) async fn handle(
     stream: &mut tokio::net::TcpStream,
@@ -199,7 +219,9 @@ pub(crate) async fn handle(
     }
     match (&agent, method, tail.as_str()) {
         (ToolId::Grok | ToolId::Codex | ToolId::Unknown(_), "GET", "/responses") => {
-            crate::responses_websocket::handle(stream, headers, read_ahead, path, ProxyOpener::Gateway(agent)).await
+            Box::pin(crate::responses_websocket::handle(
+                stream, headers, read_ahead, path, ProxyOpener::Gateway(agent),
+            )).await
         }
         (ToolId::Unknown(_), "POST", "/chat/completions") => {
             handle_claude_messages(
@@ -239,6 +261,15 @@ pub(crate) async fn handle(
             handle_claude_count_tokens(stream, &gateway, headers, body).await
         }
         (_, "GET", "/models") => handle_models(stream, &gateway, &agent).await,
+        (ToolId::Codex, "POST", "/files") => {
+            let result = super::responses_files::upload(&gateway, headers, body).await;
+            write_files_response(stream, result).await
+        }
+        (ToolId::Codex, "DELETE", file) if file.starts_with("/files/") => {
+            let id = &file["/files/".len()..];
+            let result = super::responses_files::delete(&gateway, headers, id).await;
+            write_files_response(stream, result).await
+        }
         // 旧版 Codex 以 ChatGPT 身份接入时远程压缩发 `/responses/compact`，原路径一路带给上游。
         (ToolId::Grok | ToolId::Codex | ToolId::Unknown(_), "POST", "/responses")
         | (ToolId::Codex, "POST", "/responses/compact") => {
@@ -471,7 +502,7 @@ async fn handle_images(
                 &answer,
             )
             && let Some(minimal_request) =
-                crate::gateway::images::strip_optional_json_fields(&request, content_type)
+                crate::gateway::images::strip_optional_fields_for_target(&request, content_type, Some(&relay))
             && let Ok(mut retry_upstream) = crate::protocol_proxy::open_gateway_image_request(
                 &relay,
                 edits,
@@ -555,9 +586,22 @@ pub(crate) async fn open_responses_for_agent(
         .with_extension_providers()
         .into_agent_scope(agent);
     let mut request: Value = serde_json::from_str(request_body)?;
+    // 文件在改派、压缩回退、协议转换之前固定到上传账号。失效的本地 id 也不能回落到普通路由。
+    if let Some(opened) = super::responses_files::open_if_bound(&gateway, agent, request_path, &mut request).await {
+        return Ok(opened);
+    }
     // 起名模型：Codex 给会话起名的请求改发到绑定指定的模型，不落到订阅额度上。
     // 记忆托管请求（cpx-memory/extract / cpx-memory/consolidation，#3718）由路由层按阶段严格解析，
     // 不参与起名改写、子代理继承或已退役模型拦截。
+    // 非 ASCII 供应商/模型组在 Codex 传输层使用纯 ASCII 路由别名（#3830），入站先还原为逻辑模型名，
+    // 使子代理继承、停用/退役拦截、动态路由、普通/预热/压缩转发与请求日志都看到一致的逻辑身份。
+    if *agent == ToolId::Codex
+        && let Some(binding) = gateway.active_binding(agent)
+        && let Some(raw_model) = request.get("model").and_then(Value::as_str)
+        && let Some(logical) = route::codex_alias_target(&gateway, binding, raw_model)
+    {
+        request["model"] = Value::String(logical);
+    }
     let requested_model = request.get("model").and_then(Value::as_str).unwrap_or("");
     let is_memory_request = crate::aggregate_catalog::is_aggregate_memory_model(requested_model);
     let title_model = if is_memory_request {
@@ -575,11 +619,36 @@ pub(crate) async fn open_responses_for_agent(
     let model = title_model
         .as_deref()
         .unwrap_or_else(|| request.get("model").and_then(Value::as_str).unwrap_or(""));
+    if super::capture::is_enabled()
+        && let Some(id) = live_request_id
+    {
+        let mut capture_headers = Vec::new();
+        if let Some(ua) = user_agent {
+            capture_headers.push(("user-agent".to_string(), ua.to_string()));
+        }
+        let is_stream = request
+            .get("stream")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        super::capture::begin_capture(
+            id,
+            agent.as_str(),
+            "POST",
+            request_path,
+            model,
+            is_stream,
+            &capture_headers,
+            request_body.as_bytes(),
+        );
+    }
     if *agent == ToolId::Codex && conversation_request
         && let Some(binding) = gateway.active_binding(agent)
     {
         let (slug, _) = crate::model_suffix::parse_model_suffix(model.trim());
         if route::retired_codex_model(&gateway, binding, &slug) || route::is_disabled_group_model(&gateway, &slug) {
+            if let Some(id) = live_request_id {
+                crate::request_log::mark_local_rejection(id);
+            }
             return Err(RetiredCodexModel(slug).into());
         }
     }
@@ -589,13 +658,76 @@ pub(crate) async fn open_responses_for_agent(
             .and_then(Value::as_str)
             .map(str::to_string)
     });
+    let mut dynamic_notes = Vec::new();
+    let mut effective_target_model: Option<String> = None;
+    if gateway.dynamic_routing.enabled
+        && !route::is_claude_review(agent, model)
+        && conversation_request
+        && !super::subagent_models::pinned_child(&gateway, agent, session_headers, model)
+        && !super::dynamic_route::is_websocket_continuation(&request)
+    {
+        let signals = super::dynamic_route::RequestSignals::extract(&request, request_path, model);
+        let matched = match super::dynamic_route::evaluate_rules(
+            &gateway.dynamic_routing,
+            agent.as_str(),
+            model,
+            &signals,
+        ) {
+            Some(found) => Some(found),
+            None if gateway.dynamic_routing.intent.enabled => {
+                super::dynamic_route::classify_intent(
+                    &settings,
+                    &gateway,
+                    &gateway.dynamic_routing,
+                    agent.as_str(),
+                    model,
+                    &signals,
+                )
+                .await
+            }
+            None => None,
+        };
+        if let Some(m) = matched {
+            if route::preview_plan_for_request(
+                &gateway,
+                agent,
+                &m.target_model,
+                conversation.as_deref(),
+                &request,
+            )
+            .is_ok()
+            {
+                dynamic_notes.push(m.reason);
+                effective_target_model = Some(m.target_model);
+            }
+        }
+    }
     let mut plan = route::resolve_plan_for_request(
         &gateway,
         agent,
-        model,
+        effective_target_model.as_deref().unwrap_or(model),
         conversation.as_deref(),
         &request,
-    )?;
+    ).inspect_err(|_| {
+        // 托管记忆请求不走意图分类，此处失败时还没有向上游发过请求。
+        if is_memory_request && let Some(id) = live_request_id {
+            crate::request_log::mark_local_rejection(id);
+        }
+    })?;
+    if effective_target_model.is_some() {
+        // 动态规则改派时不覆盖原模型组的会话粘滞记录。
+        plan.sticky_ttl = None;
+    }
+    // 工具输出省 Token 压缩（默认关闭，保守白名单仅压缩 CLI 工具输出）。
+    if gateway.tool_output_compression.enabled {
+        let stats = super::tool_compress::compress_request_json(
+            &mut request,
+            &gateway.tool_output_compression,
+        );
+        if let Some(note) = stats.note() {
+            dynamic_notes.push(note);
+        }
+    }
     crate::responses_websocket::restrict_plan(&mut plan)?;
     // 压缩模型（#3142）：压缩请求先改发到绑定里的压缩模型，失败回退原模型；没配置时照原样走。
     let (outcome, compaction_notes) = Box::pin(super::compaction_model::open(
@@ -639,7 +771,8 @@ pub(crate) async fn open_responses_for_agent(
                 merged.relay_name = trace.relay_name;
                 merged.upstream_model = trace.upstream_model;
             }
-            // 请求日志标出这次压缩用了哪个模型、有没有回退（只是说明，不算重试）。
+            // 请求日志标出这次压缩或动态路由用了哪个模型、有没有回退（只是说明，不算重试）。
+            merged.retry_reasons.extend(dynamic_notes);
             merged.retry_reasons.extend(compaction_notes);
             response.request_trace = Some(merged);
             Ok((response, slot))
@@ -825,6 +958,7 @@ struct DialectSink<'a> {
     inner: &'a mut tokio::net::TcpStream,
     converter: StreamConverter,
     restorer: Option<crate::gateway::redaction::StreamRestorer<'a>>,
+    live_request_id: Option<&'a str>,
 }
 
 impl SseSink for DialectSink<'_> {
@@ -838,12 +972,36 @@ impl SseSink for DialectSink<'_> {
         {
             let restored = restorer.push(text);
             if !restored.is_empty() {
+                if super::capture::is_enabled()
+                    && let Some(id) = self.live_request_id
+                {
+                    super::capture::append_downstream_response(id, Some(200), restored.as_bytes());
+                }
                 self.inner.write_all(restored.as_bytes()).await?;
             }
             return Ok(());
         }
+        if super::capture::is_enabled()
+            && let Some(id) = self.live_request_id
+        {
+            super::capture::append_downstream_response(id, Some(200), &converted);
+        }
         self.inner.write_all(&converted).await
     }
+}
+
+fn parse_raw_header_pairs(headers: &str) -> Vec<(String, String)> {
+    headers
+        .lines()
+        .filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            let name = name.trim();
+            if name.is_empty() {
+                return None;
+            }
+            Some((name.to_string(), value.trim().to_string()))
+        })
+        .collect()
 }
 
 async fn write_stream_headers(stream: &mut tokio::net::TcpStream) -> anyhow::Result<()> {
@@ -1084,13 +1242,65 @@ async fn handle_claude_messages(
     );
     request_log.set_agent(&agent);
     let live_request_id = request_log.entry.id.clone();
+    if super::capture::is_enabled() {
+        let header_pairs = parse_raw_header_pairs(headers);
+        super::capture::begin_capture(
+            &live_request_id,
+            agent.as_str(),
+            method,
+            path,
+            &client_model,
+            wants_stream,
+            &header_pairs,
+            request_text.as_bytes(),
+        );
+    }
 
     let cache_session =
         dsh_chat_cache_session(&agent, &dialect, session_header, &request, session.as_deref());
-    let plan = match route::resolve_plan_for_request(
+    let mut routed_model: Option<String> = None;
+    if gateway.dynamic_routing.enabled && !route::is_claude_review(&agent, &client_model) {
+        let signals = super::dynamic_route::RequestSignals::extract(&request, path, &client_model);
+        let matched = match super::dynamic_route::evaluate_rules(
+            &gateway.dynamic_routing,
+            agent.as_str(),
+            &client_model,
+            &signals,
+        ) {
+            Some(found) => Some(found),
+            None if gateway.dynamic_routing.intent.enabled => {
+                super::dynamic_route::classify_intent(
+                    &settings,
+                    gateway,
+                    &gateway.dynamic_routing,
+                    agent.as_str(),
+                    &client_model,
+                    &signals,
+                )
+                .await
+            }
+            None => None,
+        };
+        if let Some(m) = matched {
+            if route::preview_plan_for_request(
+                gateway,
+                &agent,
+                &m.target_model,
+                cache_session.as_deref().or(session.as_deref()),
+                &request,
+            )
+            .is_ok()
+            {
+                request_log.entry.retry_reasons.push(m.reason);
+                routed_model = Some(m.target_model);
+            }
+        }
+    }
+
+    let mut plan = match route::resolve_plan_for_request(
         gateway,
         &agent,
-        &client_model,
+        routed_model.as_deref().unwrap_or(&client_model),
         cache_session.as_deref().or(session.as_deref()),
         &request,
     ) {
@@ -1101,7 +1311,19 @@ async fn handle_claude_messages(
             return write_dialect_error(stream, &dialect, 503, &message).await;
         }
     };
+    if routed_model.is_some() {
+        plan.sticky_ttl = None;
+    }
     let mut redaction_session = crate::gateway::redaction::RedactionSession::from_settings(&gateway.redaction);
+    if gateway.tool_output_compression.enabled {
+        let stats = super::tool_compress::compress_request_json(
+            &mut request,
+            &gateway.tool_output_compression,
+        );
+        if let Some(note) = stats.note() {
+            request_log.entry.retry_reasons.push(note);
+        }
+    }
     if let Some(session) = redaction_session.as_mut() {
         session.redact_json_value(&mut request);
     }
@@ -1150,6 +1372,7 @@ async fn handle_claude_messages(
             let status = if is_client_rejection(&error) {
                 400
             } else if error.downcast_ref::<pipeline::LocalRateLimited>().is_some() {
+                request_log.entry.locally_rejected = true;
                 // 本地限速排队超时：不是上游坏了，按限流回给客户端。
                 429
             } else {
@@ -1205,14 +1428,28 @@ async fn handle_claude_messages(
             request_log.record_trace(&trace, response.status_code, wants_stream);
             if !response.is_success() {
                 let content_type = response.content_type.clone();
-                let body = response.read_body().await.unwrap_or_default();
+                let raw_body = response.read_body().await.unwrap_or_default();
+                if super::capture::is_enabled() {
+                    super::capture::set_upstream_response(
+                        &live_request_id,
+                        response.status_code,
+                        &raw_body,
+                    );
+                }
                 let (message, _, _, _) = crate::protocol_proxy::upstream_error_parts(
                     response.status_code,
                     &content_type,
-                    &body,
+                    &raw_body,
                 );
                 request_log.record_error(&response.status(), message.clone());
                 let body = serde_json::to_vec(&dialect.error_body(response.status_code, &message))?;
+                if super::capture::is_enabled() {
+                    super::capture::set_downstream_response(
+                        &live_request_id,
+                        response.status_code,
+                        &body,
+                    );
+                }
                 write_http_response(stream, &response.status(), JSON, &body).await?;
                 stream.shutdown().await?;
                 return Ok(());
@@ -1220,7 +1457,7 @@ async fn handle_claude_messages(
             let upstream_json = response.content_type.to_ascii_lowercase().contains("json");
             if wants_stream && upstream_json {
                 // 上游没理会 stream:true、回了整段 JSON：转成完整消息后再拆成事件流。
-                let (responses_json, usage) = match read_pipeline_json(&mut response, &responses_body).await {
+                let (responses_json, usage) = match read_pipeline_json(&mut response, &responses_body, Some(live_request_id.as_str())).await {
                     Ok(json) => json,
                     Err(error) => {
                         return write_bad_upstream(
@@ -1242,8 +1479,14 @@ async fn handle_claude_messages(
                     && let Ok(text) = std::str::from_utf8(&sse)
                 {
                     let restored = session.restore_json_encoded_bytes(text);
+                    if super::capture::is_enabled() {
+                        super::capture::set_downstream_response(&live_request_id, 200, restored.as_bytes());
+                    }
                     stream.write_all(restored.as_bytes()).await?;
                 } else {
+                    if super::capture::is_enabled() {
+                        super::capture::set_downstream_response(&live_request_id, 200, &sse);
+                    }
                     stream.write_all(&sse).await?;
                 }
                 stream.shutdown().await?;
@@ -1260,6 +1503,7 @@ async fn handle_claude_messages(
                         .as_ref()
                         .filter(|s| s.has_replacements())
                         .map(|s| s.stream_restorer(true)),
+                    live_request_id: Some(live_request_id.as_str()),
                 };
                 // 与直连共用搜索编排和用量记录，在转换成客户端格式前应用响应中间件。
                 let mut filtered = crate::launcher::ExtensionResponseSink::new(&mut sink, "/responses", Some(&responses_body)).await;
@@ -1300,15 +1544,24 @@ async fn handle_claude_messages(
                     {
                         let restored = restorer.push(text);
                         if !restored.is_empty() {
+                            if super::capture::is_enabled() {
+                                super::capture::append_downstream_response(&live_request_id, Some(200), restored.as_bytes());
+                            }
                             sink.inner.write_all(restored.as_bytes()).await?;
                         }
                     } else {
+                        if super::capture::is_enabled() {
+                            super::capture::append_downstream_response(&live_request_id, Some(200), &tail);
+                        }
                         sink.inner.write_all(&tail).await?;
                     }
                 }
                 if let Some(restorer) = sink.restorer.as_mut() {
                     let flushed = restorer.finish();
                     if !flushed.is_empty() {
+                        if super::capture::is_enabled() {
+                            super::capture::append_downstream_response(&live_request_id, Some(200), flushed.as_bytes());
+                        }
                         sink.inner.write_all(flushed.as_bytes()).await?;
                     }
                 }
@@ -1318,7 +1571,7 @@ async fn handle_claude_messages(
                 }
                 return Ok(());
             }
-            let (responses_json, usage) = match read_pipeline_json(&mut response, &responses_body).await {
+            let (responses_json, usage) = match read_pipeline_json(&mut response, &responses_body, Some(live_request_id.as_str())).await {
                 Ok(json) => json,
                 Err(error) => {
                     return write_bad_upstream(
@@ -1339,6 +1592,9 @@ async fn handle_claude_messages(
             {
                 body_bytes = session.restore_json_encoded_bytes(text).into_bytes();
             }
+            if super::capture::is_enabled() {
+                super::capture::set_downstream_response(&live_request_id, 200, &body_bytes);
+            }
             write_http_response(stream, "200 OK", JSON, &body_bytes).await?;
             stream.shutdown().await?;
             Ok(())
@@ -1350,8 +1606,14 @@ async fn handle_claude_messages(
 async fn read_pipeline_json(
     response: &mut crate::protocol_proxy::UpstreamProxyResponse,
     responses_body: &Value,
+    live_request_id: Option<&str>,
 ) -> anyhow::Result<(Value, Option<crate::request_log::RequestUsage>)> {
     let body = response.read_body().await?;
+    if super::capture::is_enabled()
+        && let Some(id) = live_request_id
+    {
+        super::capture::set_upstream_response(id, response.status_code, &body);
+    }
     non_stream_body_to_responses(response.wire_api, &body, Some(responses_body))
 }
 
@@ -1403,6 +1665,10 @@ async fn write_native(
 ) -> anyhow::Result<()> {
     request_log.record_trace(trace, response.status_code, response.is_stream);
     if let Some(body) = response.buffered_body.take() {
+        if super::capture::is_enabled() {
+            super::capture::set_upstream_response(&request_log.entry.id, response.status_code, &body);
+            super::capture::set_downstream_response(&request_log.entry.id, response.status_code, &body);
+        }
         if !(200..300).contains(&response.status_code) {
             let (message, _, _, _) = crate::protocol_proxy::upstream_error_parts(
                 response.status_code,
@@ -1430,7 +1696,11 @@ async fn write_native(
     };
     if !response.is_stream {
         let body = upstream.bytes().await?;
+        if super::capture::is_enabled() {
+            super::capture::set_upstream_response(&request_log.entry.id, response.status_code, &body);
+        }
         request_log.entry.usage = anthropic_usage(&body);
+        request_log.record_usage_json(&body);
         // 客户端要流式、上游没理会 stream:true 回了整段 JSON：拆成事件流再给，Claude Code 只认流。
         if wants_stream
             && let Ok(message) = serde_json::from_slice::<Value>(&body)
@@ -1438,10 +1708,17 @@ async fn write_native(
         {
             request_log.entry.stream = true;
             write_stream_headers(stream).await?;
-            stream.write_all(&anthropic_message_to_sse(&message)).await?;
+            let sse = anthropic_message_to_sse(&message);
+            if super::capture::is_enabled() {
+                super::capture::set_downstream_response(&request_log.entry.id, 200, &sse);
+            }
+            stream.write_all(&sse).await?;
             stream.shutdown().await?;
             request_log.record_stream(None, None, None);
             return Ok(());
+        }
+        if super::capture::is_enabled() {
+            super::capture::set_downstream_response(&request_log.entry.id, 200, &body);
         }
         write_http_response(stream, "200 OK", &response.content_type, &body).await?;
         stream.shutdown().await?;
@@ -1481,6 +1758,10 @@ async fn write_native(
                     }
                     observer.push(&bytes);
                     request_log.entry.usage = observer.usage();
+                    if super::capture::is_enabled() {
+                        super::capture::append_upstream_response(&request_log.entry.id, Some(200), &bytes);
+                        super::capture::append_downstream_response(&request_log.entry.id, Some(200), &bytes);
+                    }
                     stream.write_all(&bytes).await?;
                 }
             }
@@ -1781,6 +2062,15 @@ async fn handle_models(
             "has_more": false,
             "first_id": models.first(),
             "last_id": models.last()
+        }),
+        ToolId::Codex => json!({
+            "object": "list",
+            "data": models.iter().map(|model| json!({
+                "id": route::codex_transport_model(model),
+                "object": "model",
+                "created": 0,
+                "owned_by": "codex-plus"
+            })).collect::<Vec<_>>()
         }),
         _ => json!({
             "object": "list",

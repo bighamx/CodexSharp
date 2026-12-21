@@ -122,6 +122,38 @@ Codex # 专注做 Codex 与 Claude 的增强，网关在后台做多 Key、故�
 - **订阅额度**：ChatGPT 订阅账号读每次响应的 `x-codex-*` 头，并每 10 分钟查 `wham/usage`；Copilot 查
   `copilot_internal/user` 的本月高级请求。只在内存（`gateway::quota`），供应商池的账号行显示剩余比例和各窗口重置时间。
 
+## VS Code Chat 和客户端内置额度
+
+**在 VS Code 切换框架后找不到模型。** 「VS Code Chat」写入本机的 `chatLanguageModels.json` 与 `chat.defaultModel`。在本地 Copilot 框架下选 `codexplus` 分组，必要时执行 `Developer: Reload Window`。新版使用 `customendpoint` 与 `chat-completions`，旧版 Copilot Chat 可能使用 `customoai`。更改协议字段不会替 Claude 或 Codex 框架完成认证。使用这两个框架时，请按各自的要求登录或配置模型。要接入独立的 Claude Code 或 Codex 客户端，在「Agent 接入」里分别选择对应的 Agent。
+
+按 [VS Code 的模型提供方说明](https://code.visualstudio.com/docs/agent-customization/model-providers)，Copilot Agent Host 支持自带模型的实验开关 `chat.agentHost.byokModels.enabled`。即使另行启用远程直连端点，远程宿主也只会收到它能访问的公网 HTTPS 地址。本机的回环端点仅适用于本地会话。Codex # 不会自动开启这些选项或把本地服务暴露到公网。
+
+**在其他 Agent 里使用 WorkBuddy 或 Trae 的积分。** 「Agent 接入」让客户端调用这里配置的模型。WorkBuddy 和 WorkBuddy AI 只接收模型配置，Codex # 不读取它们或 Trae 的登录凭据，也不转发客户端专有额度。如果服务商提供允许外部调用的 API，请在「供应商」添加服务商给出的地址和 API Key，再给需要共享的 Agent 选择同一个供应商或模型组。计费与额度取决于该 API 账户的约定。
+
+## 恢复直连或自行管理 Codex
+
+「连接与供应商」里的「直连」先显示可选项。点某家「使用」才切到这家。要回到接入之前的配置，点「预览断开并还原」，逐项检查差异后再确认。只有仍需协议转换、模型路由、独立代理或请求改写等功能的直连供应商才需要本地转发。可在「需 Codex #」上查看原因。切换或还原后，已运行的 Codex 可能需要重启才能读到新设置。
+
+如果只希望使用增强功能，先确认当前已经直连，再在「更多供应商操作」选择「自行管理 Codex 配置」。这会关闭供应商配置切换，保留现有文件。关闭不会自动还原旧地址，也不会让依赖本地转发的供应商变成原生直连。
+
+若重启后仍缺少原生模型，点页顶的「检查模型目录」。它只尝试识别当前供应商在当前 Codex 主目录下的受管文件。确认后只在根级 `model_catalog_json` 原行开头加 `# `，文件、当前 `model`、登录信息和其他设置都保留。重启 Codex 再查看模型列表。取消该行注释即可恢复。外部目录、软链接、其他供应商的目录和预览后变更的文件不会被改写。实际可用的模型仍取决于账号权限和上游。
+
+## SSH 远端临时跟随本机供应商（实验）
+
+在「Codex → 连接与供应商 → SSH 远端跟随供应商」选择已登记的服务器。列表只取自 Codex 的 SSH 连接记录。启动前会显示目标和授权范围，平时读取状态不连服务器。首次启用或还原后，已在运行的远端 Codex 可能需要断开再连接才能重读配置。
+
+- 需要本机系统 OpenSSH，已在本机验证并保存的远端主机指纹，非交互式登录和允许反向转发的可信 Linux 服务器。远端需有 Python 3.11+、私有且可写的 `$HOME/.codex` 目录及可读的 `/proc/net/tcp`。程序不安装软件、不接受未知主机指纹，不转发 SSH Agent。详见 [OpenSSH 反向转发](https://man.openbsd.org/ssh.1#R) 和 [OpenSSH 客户端选项](https://man.openbsd.org/ssh_config.5)。
+- 确认后通过 SSH 建立单独的回环转发。远端会检查实际监听地址，只在远端备份 `config.toml` 并临时选择 `codex_plus_ssh`。远端配置内容不传回本机，不读写远端 `auth.json`，不复制本机的 API Key 和登录令牌。为避免歧义，使用顶层 `profile`、目录或配置文件是软链接、配置异常和同名供应商冲突时会拒绝接入。
+- 只有带本次连接临时令牌的 HTTP POST `/v1/responses` 与 `/v1/responses/compact` 可用。临时令牌在远端配置文件内，能读取该文件的人在连接期间可以使用本机额度。只在可信独享服务器启用。请保持管理器运行，单次只支持一个远端。
+- 新请求使用本机当前直连供应商的默认模型或网关绑定的默认模型。直连未设默认模型时优先取模型列表首项，没有列表时沿用远端请求名。本机切换后下一次请求就会重新选择，不需要重新写入远端。远端模型选择器、历史会话数据库和原有模型目录不改动。无法保证客户端能跨不同供应商恢复所有历史会话或复用加密推理状态。
+- 点「断开并还原」或关闭管理器会结束授权。远端脚本在输入流关闭或 45 秒没有心跳时尝试还原；下次连接也会检查未完成的还原。未改动时按原始字节恢复，原先没有配置文件时还原为空文件。其他项目设置变化时仅移除本次受管段。如果连受管段也被改动，程序会保留文件并报冲突，请在远端对照 `config.toml.codex-plus-ssh.bak` 恢复；最后一份备份留在远端，权限为 0600。
+
+## 在 Linux 上查找 DeepSeek Harness
+
+在「本地服务 → Agent 接入」搜索 `dsh`，结果包含折叠的实验 Agent。刚安装时点右上角刷新，立即重新探测。检测不会执行命令，也不会为了显示入口创建配置。
+
+桌面启动器可能没有加载终端的 PATH。除了 PATH 和 `~/.local/bin` 等常用路径，Linux 还会检查 `~/bin`、pnpm 的目录（含 `PNPM_HOME`）、npm 自定义前缀的 `bin`、mise 和 asdf 的 shims。自定义位置可先运行一次 dsh，让它生成 `~/.dsh`，或给启动管理器的进程设置正确的 `DSH_HOME` 后重新打开。
+
 ## 通用 Agent
 
 Codex / Claude Code / Grok 之外的 Agent 由规格表接入（`gateway/agents/`，`catalog_*.rs` 各一批）：每条规格写明怎么
@@ -207,6 +239,8 @@ Agent 打开「接入」后，池里所有打开的供应商的模型和所有�
 关掉开关时托盘恢复原来的点击行为。
 
 ## 代理设置（新旧两套）
+
+Windows 上，供应商显式指定的代理或直连优先。未指定时按上游实际地址求系统代理。回环请求保留在本机，系统返回一组代理时按目标协议取首个适用的地址。PAC 明确要求直连时，不会再被外层代理环境变量覆盖。转发路径只处理明确配置的 PAC，不主动探测 WPAD。PAC 结果按上游源缓存至多 30 秒。参见 [WinHTTP 的代理结果格式](https://learn.microsoft.com/en-us/windows/win32/api/winhttp/ns-winhttp-winhttp_proxy_info)。
 
 - **新旧共用**（「本地服务 → 服务与接入」的「本地服务选项」和下面的「请求避震」）：本地服务状态、请求体上限、请求避震。网关与旧版
   本地协议代理跑在同一个本地服务里，这些设置对两套同时生效；Claude Code 经网关的请求也走请求避震。

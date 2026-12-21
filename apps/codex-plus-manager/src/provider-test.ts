@@ -16,12 +16,15 @@ export type ProviderProbeResult = {
   /** 上游的 HTTP 状态码；没收到响应时为空。 */
   httpStatus: number | null;
   model: string;
+  audio?: boolean;
+  reportedModels?: { source: string; model: string }[];
   /** 实际和上游说的协议：responses / chat / anthropic。 */
   wireApi: string;
   firstTokenMs: number | null;
   totalMs: number;
   reply: string;
   replyTruncated: boolean;
+  cooldownSeconds?: number;
   error: string;
   keyId: string;
   keyName: string;
@@ -50,10 +53,17 @@ export function probeKeyHint(result: Pick<ProviderProbeResult, "keyName" | "keyT
     : hint("本次用的是末 4 位为 {0} 的 Key。", [result.keyTail]);
 }
 
-/** 失败时的排查提示，按后端给的分类；认证失败时附上这次用的 Key。成功返回空。 */
+/** 测试成功时也提示本次模型的冷却状态。失败时按后端分类给出排查提示。 */
 export function probeHints(result: ProviderProbeResult, account = false): ProbeHint[] {
-  if (result.ok) return [];
+  if (result.ok) {
+    const seconds = result.cooldownSeconds ?? 0;
+    return seconds > 0
+      ? [hint("上游测试成功。测试结束时，本地服务对本次凭据和模型仍有约 {0} 秒冷却时间，期间对话可能返回 429。", [String(seconds)])]
+      : [];
+  }
   switch (result.category) {
+    case "audio_unsupported":
+      return [hint("上游明确拒绝了音频输入。仅凭这一结果无法确认是否切换了模型。")];
     case "subscription_policy":
       return [hint("订阅额度策略阻止了测试：请检查使用上限和官方额度是否已刷新。")];
     case "auth": {

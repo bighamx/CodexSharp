@@ -274,6 +274,23 @@ fn write_dsh(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Resu
         let doc = set.yaml(&credentials)?;
         // 只认 version 1 的布局，别的交给 dsh 自己迁移
         if doc.scalar("version").as_deref() == Some("1") {
+            // yaml_set_child 只会合并块状映射。流式映射的左花括号也可能在注释后的下一行。
+            if let Some(block) = doc.block("refs") {
+                let mut lines = block.lines();
+                let inline = line_value(lines.next().unwrap_or_default());
+                let first = if inline.is_empty() {
+                    lines
+                        .find(|line| is_content(line))
+                        .unwrap_or_default()
+                        .trim_start()
+                } else {
+                    inline.as_str()
+                };
+                // 仅同一行的空映射可直接替换。锚点、别名和标签也可能指向流式映射。
+                if inline != "{}" && first.starts_with(['{', '&', '*', '!']) {
+                    bail!(".credentials.yaml 的 refs 无法安全合并，请先改为按行展开的普通映射再接入 dsh");
+                }
+            }
             yaml_set_child(doc, "refs", DSH_KEY_ENV, Some(&json!(wiring.token)));
         }
     }
@@ -458,6 +475,37 @@ fn dsh_route_extras(sources: &[Option<&str>]) -> Vec<(String, String)> {
     extras
 }
 
+/// DSH `@deepseek-ai/dsh-llm-pi-ai` 当前 schema 仅接受的输入模态（#3814）。
+/// 写入 `audio`、`video` 等未收录模态会让整个 `llm-pi-ai` 插件配置校验失败。
+const DSH_SUPPORTED_INPUT_MODALITIES: &[&str] = &["text", "image"];
+
+/// 把目录声明的输入模态裁剪到 DSH `llm-pi-ai` 允许的集合内（#3814）：
+/// - 上游未声明（或全为空白）时保持 #3042 回退「文本+图片」，不把能收图的模型降成纯文本；
+/// - 声明非空时仅保留 `text` / `image`（忽略大小写与首尾空白，并去重保序）；
+/// - 若声明的模态全部不被 DSH 受理（例如仅 `audio` / `video`），回退 `["text"]`，避免写出空数组。
+fn dsh_input_modalities(declared: &[String]) -> Vec<String> {
+    if !declared.iter().any(|modality| !modality.trim().is_empty()) {
+        return vec!["text".to_string(), "image".to_string()];
+    }
+    let mut filtered: Vec<String> = Vec::new();
+    for modality in declared {
+        let normalized = modality.trim().to_ascii_lowercase();
+        if let Some(&supported) = DSH_SUPPORTED_INPUT_MODALITIES
+            .iter()
+            .find(|&&item| item == normalized)
+        {
+            if !filtered.iter().any(|existing| existing == supported) {
+                filtered.push(supported.to_string());
+            }
+        }
+    }
+    if filtered.is_empty() {
+        vec!["text".to_string()]
+    } else {
+        filtered
+    }
+}
+
 fn dsh_block_with(
     wiring: &Wiring,
     user_config: Option<&str>,
@@ -469,13 +517,7 @@ fn dsh_block_with(
         .iter()
         .zip(display_names)
         .map(|(model, name)| {
-            // `input` 按目录声明的模态写：上游没声明时回退「文本+图片」（#3042——缺省只当
-            // 文本模型，dsh 就不让发图）。声明了纯文本的模型不再宣称收图。
-            let modalities: Vec<String> = if model.input_modalities.is_empty() {
-                vec!["text".to_string(), "image".to_string()]
-            } else {
-                model.input_modalities.clone()
-            };
+            let modalities = dsh_input_modalities(&model.input_modalities);
             let mut entry = json!({ "id": model.id, "name": name, "input": modalities });
             if let Some(window) = model.context_window {
                 entry["contextWindow"] = json!(window);
@@ -1715,7 +1757,7 @@ pub const WORKBUDDY: AgentSpec = AgentSpec {
     detect: |env| workbuddy_path(env).parent().is_some_and(Path::exists),
     config_path: workbuddy_path,
     write: |env, wiring, set| write_buddy_models(&workbuddy_path(env), wiring, set),
-    hint: "在 WorkBuddy 的模型选择器里选 Codex # 的模型；接入后重启 WorkBuddy",
+    hint: "重启 WorkBuddy 后选择 Codex # 模型。接入只让 WorkBuddy 调用本地服务，其他 Agent 不会获得它的内置额度。",
 };
 
 pub const WORKBUDDY_AI: AgentSpec = AgentSpec {
@@ -1727,7 +1769,7 @@ pub const WORKBUDDY_AI: AgentSpec = AgentSpec {
     detect: |env| env.home_path(".workbuddy-ai").exists(),
     config_path: workbuddy_ai_path,
     write: |env, wiring, set| write_buddy_models(&workbuddy_ai_path(env), wiring, set),
-    hint: "在 WorkBuddy AI 的模型选择器里选 Codex # 的模型；接入后重启 WorkBuddy AI",
+    hint: "重启 WorkBuddy AI 后选择 Codex # 模型。接入只让 WorkBuddy AI 调用本地服务，其他 Agent 不会获得它的内置额度。",
 };
 
 fn codebuddy_dir(env: &AgentEnv) -> PathBuf {
@@ -2511,6 +2553,48 @@ mod tests {
     }
 
     #[test]
+    fn dsh_rejects_flow_refs_without_changing_credentials() {
+        for refs in [
+            "refs:\n  {\n    other: keep\n  }\n",
+            "refs: # existing\n  # comment\n\n  {other: keep}\n",
+            "refs: {\n  other: keep\n}\n",
+            "refs: {other: keep}\n",
+            "refs:\r\n  # comment\r\n  {other: keep}\r\n",
+            "refs: &existing {other: keep}\n",
+            "refs:\n  !!map {other: keep}\n",
+            "existing: &existing {other: keep}\nrefs: *existing\n",
+        ] {
+            let home = Home::new();
+            let original = format!("version: 1\n{refs}");
+            let path = home.put(".dsh/.credentials.yaml", &original);
+            let mut set = FileSet::new();
+            let err = write_dsh(&home.env, &wiring(DSH.id), &mut set).unwrap_err();
+            assert!(err.to_string().contains("refs"));
+            assert_eq!(set.yaml(&path).unwrap().render(), original);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn dsh_merges_empty_and_block_refs_only_for_v1() {
+        let path = ".dsh/.credentials.yaml";
+        for (refs, sibling) in [("refs: {}\n", ""), ("refs:\n  other: keep\n", "  other: keep\n")] {
+            let home = Home::new();
+            home.put(path, &format!("version: 1\n{refs}"));
+            let files = home.connect(&DSH);
+            assert_eq!(
+                files[path],
+                format!("version: 1\nrefs:\n  CODEXPLUS_GATEWAY_KEY: \"cpx-gw-test\"\n{sibling}")
+            );
+            home.put(path, &files[path]);
+            assert!(!home.connect(&DSH).contains_key(path));
+        }
+        let home = Home::new();
+        home.put(path, "version: 2\nrefs: {other: keep}\n");
+        assert!(!home.connect(&DSH).contains_key(path));
+    }
+
+    #[test]
     fn dsh_writes_home_layer_and_keeps_user_routes() {
         let home = Home::new();
         home.put(
@@ -2772,6 +2856,52 @@ mod tests {
         // 上游没声明模态时保持旧行为，回退「文本+图片」，不把能收图的模型写成纯文本。
         let plain = dsh_block(&wiring("dsh"), None);
         assert!(plain.contains("- \"image\""), "{plain}");
+    }
+
+    /// DSH `llm-pi-ai` schema 只接受 `text` 与 `image`（#3814）：目录里的 `audio`、`video`
+    /// 等模态原样写入会导致整个 `llm-pi-ai` 插件配置校验失败（模型列表清空且供应商入口置灰）。
+    #[test]
+    fn dsh_block_filters_unsupported_input_modalities() {
+        let mut model = wiring("dsh");
+        model.models[0].id = "gpt-6.3-astra".to_string();
+        model.models[0].display_name = "gpt-6.3-astra".to_string();
+        model.models[0].input_modalities =
+            vec!["text".to_string(), "image".to_string(), "audio".to_string()];
+        model.models[1].id = "multimodal-future".to_string();
+        model.models[1].display_name = "multimodal-future".to_string();
+        model.models[1].input_modalities = vec![
+            " TEXT ".to_string(),
+            "video".to_string(),
+            "Image".to_string(),
+            "text".to_string(),
+            "audio".to_string(),
+        ];
+
+        let block = dsh_block(&model, None);
+        assert!(block.contains("id: \"gpt-6.3-astra\""), "{block}");
+        assert!(block.contains("- \"text\""), "{block}");
+        assert!(block.contains("- \"image\""), "{block}");
+        assert!(!block.contains("- \"audio\""), "DSH 不接受 audio 模态：{block}");
+        assert!(!block.contains("- \"video\""), "DSH 不接受 video 模态：{block}");
+        // 每个模型都只有 text 和 image 两项，共 2 次 text、2 次 image，不出现大小写变体或重复项。
+        assert_eq!(block.matches("- \"text\"").count(), 2, "{block}");
+        assert_eq!(block.matches("- \"image\"").count(), 2, "{block}");
+
+        // 若某模型只声明了 DSH 不支持的模态，回退 ["text"] 避免写出空数组或误报 image。
+        let mut unsupported_only = wiring("dsh");
+        unsupported_only.models[0].input_modalities = vec!["audio".to_string(), "video".to_string()];
+        unsupported_only.models[1].input_modalities = vec!["text".to_string()];
+        let fallback_block = dsh_block(&unsupported_only, None);
+        assert!(!fallback_block.contains("- \"audio\""), "{fallback_block}");
+        assert!(!fallback_block.contains("- \"video\""), "{fallback_block}");
+        assert!(!fallback_block.contains("- \"image\""), "{fallback_block}");
+        assert_eq!(fallback_block.matches("- \"text\"").count(), 2, "{fallback_block}");
+        assert!(!fallback_block.contains("input: []"), "{fallback_block}");
+
+        // 上游未声明模态（空数组）时保持既有 text + image 回退行为。
+        let empty_declared = dsh_block(&wiring("dsh"), None);
+        assert_eq!(empty_declared.matches("- \"text\"").count(), 2, "{empty_declared}");
+        assert_eq!(empty_declared.matches("- \"image\"").count(), 2, "{empty_declared}");
     }
 
     /// 路由级默认档要整条路由都受理（#3544）：同一条路由上的模型不一定有主模型那个档位，

@@ -6,27 +6,38 @@ mod agent_launch_commands;
 mod agent_mcp_commands;
 mod auto_takeover;
 mod claude_auto_takeover;
+mod chatgpt_history_commands;
+mod cloud_sync_commands;
 pub mod commands;
 mod computer_use_commands;
 mod codex_wsl_sync_commands;
 mod config_doctor_commands;
 mod cu_pip;
 mod dsh_plugin_commands;
+mod dynamic_route_commands;
 mod extension_community_commands;
 mod extension_curation_commands;
 mod extension_publish_commands;
 mod gateway_commands;
+mod gateway_extras_commands;
 mod global_dictation;
 pub mod install;
 mod lightweight;
+mod layout_snapshot;
+mod prompt_presets_commands;
 mod provider_lookup_commands;
 mod remote_control_commands;
 mod remote_control_worker;
+mod request_inspect_commands;
+mod resource_import_commands;
 mod runtime_health;
 mod session_retention;
 mod skill_backup_usage;
+mod skill_installer;
 mod tray_panel;
 mod shutdown_watchdog;
+#[cfg(any(windows, test))]
+mod windows_crash_summary;
 pub mod weixin_connect_bridge;
 pub mod dream_skin_bridge;
 
@@ -43,11 +54,13 @@ pub(crate) const MAIN_WINDOW_LABEL: &str = "main";
 const MAIN_WINDOW_URL: &str = "/index.html";
 
 static APP_EXITING: AtomicBool = AtomicBool::new(false);
+static PENDING_CODEX_WINDOWS: AtomicBool = AtomicBool::new(false);
 static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
 static SHUTDOWN_COMPLETE: AtomicBool = AtomicBool::new(false);
 /// 整个退出流程的等待上限，包含清理完成后的最终框架退出。
 const SHUTDOWN_WATCHDOG: u64 = 10;
 const TRAY_MENU_SHOW: &str = "tray_show_main";
+const TRAY_MENU_WINDOWS: &str = "tray_codex_windows";
 const TRAY_MENU_QUIT: &str = "tray_quit_app";
 const MANAGER_NAVIGATION_EVENT: &str = "manager-navigation-requested";
 /// 网页链接存下待确认的供应商导入 / 一键换肤后通知界面读取。
@@ -356,7 +369,19 @@ pub fn run() {
                 MAIN_WINDOW_URL
             };
             lightweight::install_ready_listener(app.handle());
-            build_main_window(app.handle(), url, !start_minimized)?;
+            // 先按隐藏创建主窗口，等前端加载完成（监听已注册）再显示：
+            // 直接可见地创建会先闪一帧未渲染的空白窗口（#3794）。等不到就绪时超时兜底显示。
+            build_main_window(app.handle(), url, false)?;
+            if !start_minimized {
+                let startup_app = app.handle().clone();
+                let ready_app = startup_app.clone();
+                tauri::async_runtime::spawn(async move {
+                    lightweight::main_window_wait_ready().await;
+                    let _ = startup_app.run_on_main_thread(move || {
+                        show_main_window(&ready_app);
+                    });
+                });
+            }
             install_tray(app)?;
             gateway_commands::set_app_handle(app.handle().clone());
             // Codex 钩子的分发条目里写的是程序绝对路径：程序换了位置（更新、换安装目录）后
@@ -436,6 +461,7 @@ pub fn run() {
             commands::launch_codex_plus,
             commands::launch_codex_multi_instance,
             commands::list_codex_multi_instances,
+            commands::restore_codex_multi_instance,
             commands::stop_codex_multi_instance,
             commands::restart_codex_multi_instance,
             commands::list_codex_multi_instance_options,
@@ -444,6 +470,9 @@ pub fn run() {
             commands::set_full_access_lock,
             commands::restart_codex_plus,
             commands::stop_codex_plus,
+            chatgpt_history_commands::import_chatgpt_sidebar,
+            chatgpt_history_commands::import_chatgpt_export,
+            chatgpt_history_commands::save_chatgpt_index,
             commands::load_settings,
             config_doctor_commands::config_doctor_request,
             codex_wsl_sync_commands::codex_wsl_sync_request,
@@ -515,8 +544,17 @@ pub fn run() {
             provider_lookup_commands::fetch_provider_models,
             provider_lookup_commands::lookup_model_prices,
             agent_launch_commands::open_agent_terminal,
+            agent_mcp_commands::list_management_agents,
+            agent_mcp_commands::save_management_agent_paths,
             agent_mcp_commands::load_agent_mcp,
             agent_mcp_commands::save_agent_mcp,
+            cloud_sync_commands::cloud_sync_request,
+            dynamic_route_commands::dynamic_route_request,
+            gateway_extras_commands::gateway_extras_request,
+            prompt_presets_commands::prompt_presets_request,
+            request_inspect_commands::request_inspect_request,
+            resource_import_commands::resource_import_request,
+            gateway_commands::gateway_request_policy_mode,
             gateway_commands::load_gateway,
             gateway_commands::save_gateway_binding,
             gateway_commands::preview_gateway_disconnect,
@@ -544,6 +582,8 @@ pub fn run() {
             gateway_commands::load_gateway_port,
             gateway_commands::save_gateway_port,
             gateway_commands::save_gateway_subagent_model_policy,
+            gateway_commands::save_gateway_context_preset,
+            gateway_commands::save_gateway_subscription_reset_priority,
             gateway_commands::reset_gateway_key_health,
             gateway_commands::create_gateway_provider,
             gateway_commands::update_gateway_provider,
@@ -575,6 +615,7 @@ pub fn run() {
             gateway_commands::load_gateway_quota_history,
             gateway_commands::load_gateway_quota_value,
             gateway_commands::sync_gateway_provider_prices,
+            gateway_commands::set_gateway_responses_files,
             gateway_commands::set_gateway_provider_enabled,
             gateway_commands::reorder_gateway_providers,
             gateway_commands::save_gateway_group,
@@ -714,6 +755,10 @@ pub fn run() {
             commands::restore_skill_backup,
             commands::delete_skill_backup,
             skill_backup_usage::skill_backup_usage,
+            skill_installer::list_skill_installers,
+            skill_installer::inspect_skill_installer,
+            skill_installer::check_skill_installer,
+            skill_installer::apply_skill_installer,
             commands::upsert_skill_repo,
             commands::inspect_skill_repo,
             commands::delete_skill_repo,
@@ -730,6 +775,8 @@ pub fn run() {
             commands::set_watcher_start_codex_on_open,
             commands::load_relay_proxy,
             commands::load_relay_proxies,
+            commands::release_codex_model_catalog,
+            commands::ssh_provider_session,
             commands::set_relay_proxy,
             commands::load_relay_feature,
             commands::set_relay_feature,
@@ -853,7 +900,7 @@ pub fn run() {
             match event {
                 tauri::RunEvent::Opened { urls } => {
                     for url in urls {
-                        if handle_dream_skin_url(url.as_str()) || handle_extension_install_url(url.as_str()) || handle_provider_import_url(url.as_str()) {
+                        if handle_dream_skin_url(url.as_str()) || handle_extension_install_url(url.as_str()) || handle_resource_import_url(url.as_str()) || handle_provider_import_url(url.as_str()) {
                             show_main_window(app_handle);
                             // 界面收到后读一次待确认导入 / 一键换肤并弹确认框（不再轮询）。
                             let _ = app_handle.emit(PENDING_IMPORT_CHANGED_EVENT, ());
@@ -905,6 +952,35 @@ pub fn handle_extension_install_url(url: &str) -> bool {
                 serde_json::json!({
                     "error": error.to_string()
                 }),
+            );
+            false
+        }
+    }
+}
+
+/// 网页资源一键导入链接（MCP / Skill / 提示词：`codexplusplus://v1/import/{mcp,skill,prompt}?…`）：
+/// 存为待确认导入，界面读到后弹出确认框，绝不静默写入。
+pub fn handle_resource_import_url(url: &str) -> bool {
+    if !codex_plus_core::resource_import_link::is_resource_import_url(url) {
+        return false;
+    }
+    match codex_plus_core::resource_import_link::save_pending_resource_import_from_url(url) {
+        Ok(request) => {
+            let kind = match &request {
+                codex_plus_core::resource_import_link::ResourceImportRequest::Mcp(_) => "mcp",
+                codex_plus_core::resource_import_link::ResourceImportRequest::Skill(_) => "skill",
+                codex_plus_core::resource_import_link::ResourceImportRequest::Prompt(_) => "prompt",
+            };
+            let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                "manager.resource_import_url.pending",
+                serde_json::json!({ "kind": kind }),
+            );
+            true
+        }
+        Err(error) => {
+            let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                "manager.resource_import_url.failed",
+                serde_json::json!({ "error": error.to_string() }),
             );
             false
         }
@@ -964,10 +1040,30 @@ pub fn handle_dream_skin_url(url: &str) -> bool {
     }
 }
 
+fn tray_menu_items<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    show_label: &str,
+    windows_label: &str,
+    quit_label: &str,
+) -> tauri::Result<Menu<R>> {
+    let show = MenuItem::with_id(app, TRAY_MENU_SHOW, show_label, true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, TRAY_MENU_QUIT, quit_label, true, None::<&str>)?;
+    if cfg!(windows) {
+        let windows = MenuItem::with_id(app, TRAY_MENU_WINDOWS, windows_label, true, None::<&str>)?;
+        Menu::with_items(app, &[&show, &windows, &quit])
+    } else {
+        Menu::with_items(app, &[&show, &quit])
+    }
+}
+
+fn show_codex_windows<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
+    PENDING_CODEX_WINDOWS.store(true, Ordering::Release);
+    show_main_window(app);
+    let _ = app.emit(MANAGER_NAVIGATION_EVENT, ());
+}
+
 fn install_tray<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::Result<()> {
-    let show_item = MenuItem::with_id(app, TRAY_MENU_SHOW, "显示主窗口", true, None::<&str>)?;
-    let quit_item = MenuItem::with_id(app, TRAY_MENU_QUIT, "退出程序", true, None::<&str>)?;
-    let tray_menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+    let tray_menu = tray_menu_items(app.handle(), "显示主窗口", "Codex 窗口", "退出程序")?;
 
     let mut tray_builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&tray_menu)
@@ -976,6 +1072,7 @@ fn install_tray<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::Result<()> {
             TRAY_MENU_SHOW => {
                 show_main_window(app);
             }
+            TRAY_MENU_WINDOWS => show_codex_windows(app),
             TRAY_MENU_QUIT => {
                 record_shutdown_entry("app.tray_quit", shutdown_entry_snapshot(None));
                 APP_EXITING.store(true, Ordering::SeqCst);
@@ -1289,16 +1386,13 @@ pub(crate) fn sync_webview_visibility<R: tauri::Runtime>(
 fn update_tray_labels<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     show_label: String,
+    windows_label: String,
     quit_label: String,
     window_title: String,
 ) {
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
-        let show_item = MenuItem::with_id(&app, TRAY_MENU_SHOW, &show_label, true, None::<&str>);
-        let quit_item = MenuItem::with_id(&app, TRAY_MENU_QUIT, &quit_label, true, None::<&str>);
-        if let (Ok(show), Ok(quit)) = (show_item, quit_item) {
-            if let Ok(menu) = Menu::with_items(&app, &[&show, &quit]) {
-                let _ = tray.set_menu(Some(menu));
-            }
+        if let Ok(menu) = tray_menu_items(&app, &show_label, &windows_label, &quit_label) {
+            let _ = tray.set_menu(Some(menu));
         }
     }
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
