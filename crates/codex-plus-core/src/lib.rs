@@ -32,6 +32,7 @@ pub mod codex_app_state;
 pub mod codex_cli_version;
 pub mod config_doctor;
 pub mod codex_home;
+pub mod codex_login_proxy;
 pub mod custom_prompts;
 pub mod codex_local_storage;
 pub mod codex_sqlite;
@@ -120,6 +121,7 @@ pub(crate) mod responses_exec;
 pub(crate) mod responses_exec_sse;
 pub(crate) mod responses_exec_transport;
 pub(crate) mod rollout_file;
+pub mod rollout_read_cache;
 pub mod routes;
 pub mod script_market;
 pub mod session_names;
@@ -182,6 +184,16 @@ pub fn windows_create_no_window() -> u32 {
     windows_integration::CREATE_NO_WINDOW
 }
 
+/// 当前进程是否以 Windows 管理员（提权）身份运行；非 Windows 平台恒返回 `false`。
+pub fn windows_current_process_is_elevated() -> bool {
+    windows_integration::current_process_is_elevated()
+}
+
+/// 构造经严格白名单校验的 `shell:AppsFolder\<AUMID>` 激活目标（跨平台纯函数）。
+pub fn windows_build_shell_apps_folder_target(aumid: &str) -> anyhow::Result<String> {
+    windows_integration::build_shell_apps_folder_target(aumid)
+}
+
 #[cfg(windows)]
 pub fn windows_open_url(url: &str) -> anyhow::Result<()> {
     windows_integration::open_url(url)
@@ -217,6 +229,18 @@ pub fn windows_apply_codexplusplus_icon_to_process_window(
 #[cfg(windows)]
 pub fn windows_enumerate_processes() -> Vec<windows_integration::WindowsProcessInfo> {
     windows_integration::enumerate_processes()
+}
+
+/// 读取 Windows 当前用户应用外观是否为深色（`AppsUseLightTheme == 0`），用于建窗前对齐底色（#3909）。
+#[cfg(windows)]
+pub fn windows_system_prefers_dark() -> Option<bool> {
+    windows_integration::system_prefers_dark()
+}
+
+/// 为 Windows 主窗口补充 `WS_CLIPCHILDREN`，减少最大化/缩放时的背景擦除闪烁（#3909）。
+#[cfg(windows)]
+pub fn windows_ensure_window_clip_children(raw_hwnd: isize) -> bool {
+    windows_integration::ensure_window_clip_children(raw_hwnd)
 }
 
 /// 单元测试也进家目录沙箱：测试不许碰用户的真实目录（见 [`test_sandbox`]）。

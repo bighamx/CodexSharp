@@ -37,7 +37,7 @@ import { intlLocale, t, tf } from "@/i18n";
 import { CxCard, CxEmpty, CxFilters, CxLoading, CxToolbar } from "./cx-layout";
 import { RequestBodyInspector, type RequestBodyInspectorPoolItem } from "./RequestBodyInspector";
 import type { RequestLogEntry, Status } from "./app-types";
-import { requestDiagnostic, requestDispatch, requestPurpose } from "./request-purpose";
+import { isPayloadTooLarge, requestDiagnostic, requestDispatch, requestErrorSummary, requestPayloadFacts, requestPurpose } from "./request-purpose";
 import { requestLogAgent } from "./app-shared";
 
 type RequestLogsResult = {
@@ -154,17 +154,9 @@ function isImageRequest(entry: { wireApi?: string }): boolean {
 const REQUEST_LOG_LIMIT = 300;
 const REQUEST_LOG_POLL_MS = 2000;
 
-/** 失败请求在列表里直接显示的错误摘要：上游返回 JSON 时取里面的 message，否则取第一行。 */
+/** 失败请求在列表里直接显示的错误摘要（JSON 取 message、HTML 错误页取标题，逻辑见 request-purpose.ts）。 */
 function requestLogErrorSummary(error: string): string {
-  const text = error.trim();
-  try {
-    const value = JSON.parse(text) as { error?: { message?: unknown } | string; message?: unknown };
-    const message = typeof value.error === "string" ? value.error : value.error?.message ?? value.message;
-    if (typeof message === "string" && message.trim()) return message.trim();
-  } catch {
-    // 不是 JSON，按原文处理。
-  }
-  return text.split("\n")[0] ?? text;
+  return requestErrorSummary(error);
 }
 
 type RequestLogRowProps = {
@@ -189,6 +181,8 @@ const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, prov
   const safeError = useMemo(() => maskRequestText(entry.error ?? ""), [entry.error]);
   const errorSummary = safeError ? requestLogErrorSummary(safeError).slice(0, 180) : "";
   const retryReasons = maskRequestText(requestLogRetryReasons(entry));
+  const payloadFacts = requestPayloadFacts(entry);
+  const payloadTooLarge = isPayloadTooLarge(entry);
   const [copiedField, setCopiedField] = useState<"id" | "error" | "diagnostic" | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   useEffect(() => () => {
@@ -237,7 +231,6 @@ const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, prov
                 event.stopPropagation();
                 void invoke<{ status: string; message: string }>("cancel_request_log_live", { id: entry.id });
               }}
-              style={{ marginLeft: 6, fontSize: 11 }}
               title={t("主动中断这条正在等待或流式中的请求")}
               type="button"
             >
@@ -260,7 +253,7 @@ const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, prov
         )}
         <span className="request-log-ellipsis request-log-source" role="cell" title={`${agentName(requestLogAgent(entry))} · ${provider}`}>
           <AgentGlyph agent={requestLogAgent(entry)} />
-          {provider || "-"}
+          <span className="request-log-ellipsis">{provider || "-"}</span>
         </span>
         <span className="request-log-ellipsis" role="cell" title={entry.upstreamModel ? `${model} → ${upstream}` : model}>
           {purpose && <em className="request-log-kind">{t(purpose)}</em>}
@@ -301,14 +294,13 @@ const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, prov
                   : (isImageRequest(entry) ? t("生成中") : t("流式中"))
                 : formatRequestLogTokens(entry.usage?.outputTokens)}
             </span>
-            <span role="cell">
+            <span className="request-log-cache" role="cell">
               {running ? (
                 <span className="request-log-muted">{(isImageRequest(entry) ? t("生成中") : t("流式中"))}</span>
               ) : entry.usage?.cachedTokens ? (
                 <>
                   {formatRequestLogTokens(entry.usage.cachedTokens)}
                   <small>
-                    {" · "}
                     {formatRequestLogCacheHitRatio(
                       entry.usage.inputTokens,
                       entry.usage.cachedTokens,
@@ -348,7 +340,24 @@ const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, prov
                 </button>
               </div>
             ) : null}
+            {payloadTooLarge ? (
+              <div className="request-log-diagnostic" role="note" style={{ display: "block", lineHeight: 1.6 }}>
+                <strong>{t("请求体超过上游大小限制（HTTP 413）")}</strong>
+                <div>{t("这是上游中转（如 OpenResty / Nginx 的 client_max_body_size）拒绝了过大的请求，不是 Codex # 本地代理的上限。")}</div>
+                <div>{t("可在供应商「高级兼容选项」中开启「大图压缩」或「上游 Zstd 请求体压缩」，或在 Codex 中执行 /compact、新开会话来缩小请求体。")}</div>
+              </div>
+            ) : null}
             <dl>
+              {payloadFacts ? (
+                <div>
+                  <dt>{t("请求体")}</dt>
+                  <dd>
+                    {payloadFacts.bodySize}
+                    {payloadFacts.imageCount > 0 ? ` · ${payloadFacts.imageSize ? tf("图片 {0} 张 / {1}", [payloadFacts.imageCount, payloadFacts.imageSize]) : tf("图片 {0} 张", [payloadFacts.imageCount])}` : ""}
+                    {payloadFacts.shrunk ? ` · ${t("已自动压缩重试")}` : ""}
+                  </dd>
+                </div>
+              ) : null}
               <div>
                 <dt>{t("请求 ID")}</dt>
                 <dd>
@@ -553,11 +562,17 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
         setError(result.message ? t(result.message) : t("读取请求日志失败。"));
       }
     } catch (cause) {
+      if (id !== latestLoad.current) return;
       setError(t(errorText(cause)));
     } finally {
-      setLoading(false);
+      if (id === latestLoad.current) setLoading(false);
     }
   };
+  const loadRef = useRef(load);
+  loadRef.current = load;
+  const handleReplayed = useCallback(() => {
+    void loadRef.current(false);
+  }, []);
 
   useEffect(() => {
     void load();
@@ -852,7 +867,7 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
                     key={entry.id}
                     model={names?.model ?? entry.model}
                     nowMs={entry.state === "running" ? nowMs : 0}
-                    onReplayed={() => void load(false)}
+                    onReplayed={handleReplayed}
                     onToggle={toggleExpanded}
                     pool={inspectorPool}
                     provider={names?.provider ?? maskAccountName(maskRequestText(entry.relayName || entry.relayId || ""))}

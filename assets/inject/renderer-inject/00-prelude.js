@@ -528,7 +528,7 @@
   const codexPlusWindowZoomVar = "--codex-window-zoom";
   const codexDeleteVersion = "7";
   const codexExportVersion = "1";
-  const codexActionGroupVersion = "8";
+  const codexActionGroupVersion = "9";
   const codexArchiveRowActionsVersion = "1";
   const codexArchiveDeleteAllVersion = "2";
   const codexConversationViewVersion = "1";
@@ -556,7 +556,7 @@
   const codexThreadScrollStreamGraceMs = 12000;
   const codexThreadScrollProgrammaticGuardVersion = "dispatcher:3";
   const codexThreadScrollRouteHooksVersion = "dispatcher:3";
-  const codexThreadScrollListenerVersion = "6";
+  const codexThreadScrollListenerVersion = "7";
   const codexThreadScrollUserIntentVersion = "dispatcher:2";
   const codexPlusDreamSkinStyleId = "codex-dream-skin-style";
   const codexPlusDreamSkinPlatform = String(window.__CODEX_PLUS_DREAM_SKIN_PLATFORM__ || "macos");
@@ -581,6 +581,7 @@
   window.__codexPlusConversationViewCleanup = null;
   const selectors = {
     sidebarThread: "[data-app-action-sidebar-thread-id]",
+    sidebarScrollRoot: 'aside.app-shell-left-panel, nav.sidebar-foreground, nav[aria-label="聊天历史记录"], nav[aria-label="Chat history"], [data-app-action-sidebar-thread-id]',
     threadTitle: "[data-thread-title]",
     appHeader: '[data-app-shell-titlebar], [class*="ApplicationMenuTopBar"], .app-header-tint',
     archiveNav: 'button[aria-label="已归档对话"], button[aria-label="Archived conversations"]',
@@ -955,6 +956,7 @@
       typeof codexPlusRailWeixinId === "string" ? `#${codexPlusRailWeixinId}` : null,
       typeof codexPlusRailTasksId === "string" ? `#${codexPlusRailTasksId}` : null,
       typeof capacityAutoRetryChipId === "string" ? `#${capacityAutoRetryChipId}` : null,
+      typeof quotaAutoContinueChipId === "string" ? `#${quotaAutoContinueChipId}` : null,
     ].filter(Boolean).join(", ");
     document.querySelectorAll(selector).forEach((node) => {
       codexPlusTranslateInjectedSubtree(node);

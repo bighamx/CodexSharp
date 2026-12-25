@@ -887,6 +887,7 @@ fn codex_model_metadata(
             narrow_search_tool(&mut fields, &member_fields);
             // 组里轮到不收图的那家就会失败：图片能力取各成员的交集。
             narrow_image_capability(&mut fields, &member_fields);
+            narrow_max_output_tokens(&mut fields, &member_fields);
             narrow_multi_agent_version(&mut fields, &member_fields, distinct_providers);
             // 设了图像输入模型（#3150）：带图片的请求只发给它，组就能收图，原图细节按图像输入模型的算。
             if !group.image_input_model.trim().is_empty() {
@@ -963,6 +964,7 @@ fn codex_model_metadata(
                 .len();
             narrow_chat_tools(&mut fields, &member_fields);
             narrow_image_capability(&mut fields, &member_fields);
+            narrow_max_output_tokens(&mut fields, &member_fields);
             narrow_multi_agent_version(&mut fields, &member_fields, distinct_providers);
             let all_support_fast = !members.is_empty()
                 && members.iter().all(|(relay, _)| {
@@ -1071,6 +1073,7 @@ fn codex_model_metadata(
                 narrow_chat_tools(&mut fields, &member_fields);
                 narrow_search_tool(&mut fields, &member_fields);
                 narrow_image_capability(&mut fields, &member_fields);
+                narrow_max_output_tokens(&mut fields, &member_fields);
                 narrow_multi_agent_version(
                     &mut fields,
                     &member_fields,
@@ -1095,6 +1098,8 @@ fn codex_model_metadata(
                     .collect();
                 narrow_chat_tools(&mut fields, &member_fields);
                 narrow_search_tool(&mut fields, &member_fields);
+                narrow_image_capability(&mut fields, &member_fields);
+                narrow_max_output_tokens(&mut fields, &member_fields);
                 narrow_multi_agent_version(&mut fields, &[], providers);
             }
             if codex_favorite(gateway, &relays, &model) {
@@ -1283,13 +1288,19 @@ fn member_catalog_entry(
 ) -> Option<Value> {
     let mut entry = member_catalog_entry_from_profile(cache, relays, index, upstream)?;
     let relay = relays[index];
-    if let Some(declared) = gateway
-        .provider(&relay.id)
-        .and_then(|provider| provider.upstream_reasoning.as_ref())
-        .and_then(|declared| crate::gateway::meta_sync::upstream_reasoning_for(declared, upstream))
-        && !crate::gateway::meta_sync::reasoning_set_in_profile(relay, upstream)
-    {
-        apply_upstream_reasoning(&mut entry, declared);
+    if let Some(provider) = gateway.provider(&relay.id) {
+        if let Some(declared) = provider
+            .upstream_reasoning
+            .as_ref()
+            .and_then(|declared| crate::gateway::meta_sync::upstream_reasoning_for(declared, upstream))
+            && !crate::gateway::meta_sync::reasoning_set_in_profile(relay, upstream)
+        {
+            apply_upstream_reasoning(&mut entry, declared);
+        }
+        // 共享供应商显式设了最大输出 tokens 时写进目录条目，没设则保持原有条目不动。
+        if let Some(limit) = provider.max_output_tokens_for(upstream) {
+            entry["max_output_tokens"] = json!(limit);
+        }
     }
     Some(entry)
 }
@@ -1374,6 +1385,21 @@ fn narrow_search_tool(fields: &mut Map<String, Value>, members: &[Map<String, Va
         .any(|m| m.get("supports_search_tool") == Some(&json!(false)))
     {
         fields.insert("supports_search_tool".into(), json!(false));
+    }
+}
+
+/// 多家都可能承接请求时，单次输出上限取声明过的最小值（与窗口取最小一致，宁小勿大）。
+fn narrow_max_output_tokens(fields: &mut Map<String, Value>, members: &[Map<String, Value>]) {
+    if let Some(limit) = members
+        .iter()
+        .filter_map(|member| {
+            ["max_output_tokens", "max_completion_tokens", "output_tokens"]
+                .iter()
+                .find_map(|key| member.get(*key).and_then(Value::as_u64))
+        })
+        .min()
+    {
+        fields.insert("max_output_tokens".into(), json!(limit));
     }
 }
 
@@ -2417,15 +2443,76 @@ fn validate_codex_model(
     Ok(())
 }
 
+fn live_custom_supports_websockets(live_config: Option<&str>) -> Option<bool> {
+    let doc = live_config?.parse::<toml_edit::DocumentMut>().ok()?;
+    doc.get("model_providers")
+        .and_then(|providers| providers.get("custom"))
+        .and_then(toml_edit::Item::as_table_like)
+        .and_then(|table| table.get("supports_websockets"))
+        .and_then(toml_edit::Item::as_bool)
+}
+
+fn apply_managed_codex_websocket_flag(
+    contents: &str,
+    live_supports_websockets: Option<bool>,
+    settings: &BackendSettings,
+    gateway: &GatewaySettings,
+    force_enable: bool,
+) -> anyhow::Result<String> {
+    let desired = if force_enable {
+        Some(true)
+    } else if live_supports_websockets == Some(false) {
+        // 常规写入/刷新永不覆盖用户在 live config.toml 里显式写下的 `supports_websockets = false`。
+        Some(false)
+    } else if gateway.responses_websocket
+        && crate::protocol_proxy::websocket_protocol_pool_compatible(settings, gateway)
+    {
+        Some(true)
+    } else {
+        None
+    };
+    let mut doc = contents
+        .parse::<toml_edit::DocumentMut>()
+        .context("托管供应商配置不是合法 TOML")?;
+    if let Some(table) = doc
+        .get_mut("model_providers")
+        .and_then(toml_edit::Item::as_table_like_mut)
+        .and_then(|providers| providers.get_mut("custom"))
+        .and_then(toml_edit::Item::as_table_like_mut)
+    {
+        match desired {
+            Some(flag) => {
+                table.insert("supports_websockets", toml_edit::value(flag));
+            }
+            None => {
+                table.remove("supports_websockets");
+            }
+        }
+    }
+    Ok(doc.to_string())
+}
+
 fn write_codex(
     ctx: &ApplyContext,
     gateway: &GatewaySettings,
     binding: &AgentBinding,
     reapply: bool,
 ) -> anyhow::Result<bool> {
+    write_codex_with_websocket_override(ctx, gateway, binding, reapply, false)
+}
+
+fn write_codex_with_websocket_override(
+    ctx: &ApplyContext,
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    reapply: bool,
+    force_enable_websocket: bool,
+) -> anyhow::Result<bool> {
     let mut settings = ctx.settings.load()?;
     validate_codex_model(&settings, gateway, binding)?;
     let connection_before = codex_connection_state(&ctx.codex_home)?;
+    let live_config = std::fs::read_to_string(ctx.codex_home.join(CODEX_LIVE_FILES[0])).ok();
+    let live_supports_websockets = live_custom_supports_websockets(live_config.as_deref());
     // Codex 在 WSL 里运行：网关额外监听 WSL 网卡，地址写成它（#2773）；拿不到时保持回环。
     let wsl_host = crate::wsl_network::codex_gateway_wsl_host(&ctx.codex_home, ctx.port).address();
     // Codex 自己没登录、池里有网关登录的 ChatGPT 账号：借给 Codex，让它以官方身份接入。
@@ -2443,12 +2530,19 @@ fn write_codex(
         wsl_host,
         signed_in || lend.is_some(),
     )?;
+    profile.config_contents = apply_managed_codex_websocket_flag(
+        &profile.config_contents,
+        live_supports_websockets,
+        &settings,
+        gateway,
+        force_enable_websocket,
+    )?;
     // 用户写在实时配置里、与路由无关的根级设置跟着托管供应商走（#2771）：
     // 刚接入时来自上一个供应商写下的配置，已在网关上时来自用户之后的改动。
-    if let Some(live) = std::fs::read_to_string(ctx.codex_home.join(CODEX_LIVE_FILES[0])).ok()
+    if let Some(live) = live_config.as_deref()
         && let Some(carried) = carry_codex_user_root_settings(
             &profile.config_contents,
-            &live,
+            live,
             &codex_common_root_keys(&settings),
             false,
         )
@@ -2545,6 +2639,7 @@ fn codex_connection_state(
                     "requires_openai_auth",
                     "experimental_bearer_token",
                     "env_key",
+                    "supports_websockets",
                 ] {
                     if let Some(value) = table.get(key) {
                         selected.insert(key.to_string(), value.clone());
@@ -2562,6 +2657,38 @@ fn codex_connection_state(
             "tokens": auth.get("tokens")
         })));
     Ok((config, auth))
+}
+
+/// 用户主动点击「同步 Codex WebSocket 配置」时调用：
+/// 校验 Codex 已接入网关、WebSocket 开关已开启且协议池均为原生 Responses，
+/// 然后把托管的 `[model_providers.custom].supports_websockets = true` 写入配置（显式覆盖缺失或 `false`）
+/// 并在连接状态变化时发布连接代际。
+pub fn force_enable_codex_websocket(ctx: &ApplyContext) -> anyhow::Result<bool> {
+    let _guard = AGENT_CONFIG_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let raw_gateway = ctx.gateway.load()?;
+    let binding = raw_gateway
+        .binding(&ToolId::Codex)
+        .filter(|binding| binding.enabled)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("Codex 尚未接入本地服务，无法同步 WebSocket 配置"))?;
+    if taken_over(ctx, &ToolId::Codex).is_some() {
+        bail!("Codex 配置已被外部修改，请先重新接入本地服务");
+    }
+    if !raw_gateway.responses_websocket {
+        bail!("请先打开「Codex 用 WebSocket 连接」开关");
+    }
+    let settings = ctx.settings.load()?;
+    if !crate::protocol_proxy::websocket_protocol_pool_compatible(&settings, &raw_gateway) {
+        bail!("当前包含非原生 Responses 协议的供应商，无法为 Codex 启用 WebSocket");
+    }
+    let gateway = raw_gateway
+        .with_extension_providers()
+        .into_agent_scope(&ToolId::Codex);
+    let changed = write_codex_with_websocket_override(ctx, &gateway, &binding, false, true)?;
+    if changed {
+        crate::gateway::connection_generation::publish(&ctx.codex_home)?;
+    }
+    Ok(changed)
 }
 
 /// 开启（或更新）一个 Agent 的网关绑定，并把它的配置指向网关。
@@ -3377,7 +3504,7 @@ pub fn sync_codex_identity_after_selection(ctx: &ApplyContext) -> anyhow::Result
         {
             crate::gateway::connection_generation::publish(&ctx.codex_home)?;
         } else if settings.active_relay_id != CODEX_GATEWAY_RELAY_ID
-            && !settings.chatgpt_compat_enabled
+            && !crate::chatgpt_compat_apply::owns_files(&settings)
         {
             // 直连模式下外层切换「Codex 登录身份」时，同步自定义供应商的 requires_openai_auth，
             // 让自带凭据的纯 API 供应商无需切回「官方登录 + API」也能配合 ChatGPT 账号或退出登录。
@@ -3389,7 +3516,29 @@ pub fn sync_codex_identity_after_selection(ctx: &ApplyContext) -> anyhow::Result
 
 pub fn sync_codex_identity(ctx: &ApplyContext) -> anyhow::Result<bool> {
     let _guard = AGENT_CONFIG_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let gateway = ctx.gateway.load()?;
+    // 必须与 write_agent_config / images::status 保持一致，并入拓展供应商并切到 Codex 作用域：
+    // 否则拓展提供的生图模型在启动同步时会被判为不可用，反向摘掉 `x-openai-actor-authorization` 导致会话内 `image_gen` 消失。
+    let gateway = ctx
+        .gateway
+        .load()?
+        .with_extension_providers()
+        .into_agent_scope(&ToolId::Codex);
+    sync_codex_identity_with_gateway(ctx, &gateway)
+}
+
+#[doc(hidden)]
+pub fn sync_codex_identity_with_gateway_for_test(
+    ctx: &ApplyContext,
+    gateway: &GatewaySettings,
+) -> anyhow::Result<bool> {
+    let _guard = AGENT_CONFIG_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    sync_codex_identity_with_gateway(ctx, gateway)
+}
+
+fn sync_codex_identity_with_gateway(
+    ctx: &ApplyContext,
+    gateway: &GatewaySettings,
+) -> anyhow::Result<bool> {
     let Some(binding) = gateway
         .binding(&ToolId::Codex)
         .filter(|binding| binding.enabled)
@@ -3416,30 +3565,44 @@ pub fn sync_codex_identity(ctx: &ApplyContext) -> anyhow::Result<bool> {
         settings.active_relay_session_provider() == crate::settings::RelaySessionProvider::Openai;
     let can_sign_in = codex_signed_in(&ctx.codex_home)
         || (crate::native_auth::selection_allows_auto_lend(&settings)
-            && lendable_login(&gateway).is_some());
+            && lendable_login(gateway).is_some());
     let image_config_matches = if can_sign_in {
         true
     } else {
-        let config = std::fs::read_to_string(ctx.codex_home.join("config.toml"))?
-            .parse::<toml_edit::DocumentMut>()?;
-        let provider = config
-            .get("model_provider")
-            .and_then(toml_edit::Item::as_str)
-            .unwrap_or("openai");
-        let registered = config
-            .get("model_providers")
-            .and_then(|providers| providers.get(provider))
-            .and_then(|provider| provider.get("http_headers"))
-            .and_then(|headers| headers.get("x-openai-actor-authorization"))
-            .and_then(toml_edit::Item::as_str)
-            == Some("codex-plus-gateway-image-generation");
-        registered == crate::gateway::images::targets(&gateway, &ToolId::Codex, None).is_ok()
+        // Codex 的 `ModelProviderInfo::uses_openai_actor_authorization()` 同时要求
+        // `requires_openai_auth = false` 与 `http_headers["x-openai-actor-authorization"]`；
+        // 两者缺一不可，且 config.toml 异常时应按未就绪触发重写修复而非报错中止。
+        let registered = std::fs::read_to_string(ctx.codex_home.join("config.toml"))
+            .ok()
+            .and_then(|text| text.parse::<toml_edit::DocumentMut>().ok())
+            .is_some_and(|config| {
+                let provider = config
+                    .get("model_provider")
+                    .and_then(toml_edit::Item::as_str)
+                    .unwrap_or("openai");
+                let Some(table) = config
+                    .get("model_providers")
+                    .and_then(|providers| providers.get(provider))
+                else {
+                    return false;
+                };
+                let requires_openai_auth = table
+                    .get("requires_openai_auth")
+                    .and_then(toml_edit::Item::as_bool);
+                let has_actor_header = table
+                    .get("http_headers")
+                    .and_then(|headers| headers.get("x-openai-actor-authorization"))
+                    .and_then(toml_edit::Item::as_str)
+                    == Some("codex-plus-gateway-image-generation");
+                requires_openai_auth == Some(false) && has_actor_header
+            });
+        registered == crate::gateway::images::targets(gateway, &ToolId::Codex, None).is_ok()
     };
     if keeps_login == can_sign_in && image_config_matches {
         release_signed_out_selection_after_native_login(ctx, &mut settings)?;
         return Ok(false);
     }
-    if write_codex(ctx, &gateway, &binding.clone(), false)? {
+    if write_codex(ctx, gateway, &binding.clone(), false)? {
         crate::gateway::connection_generation::publish(&ctx.codex_home)?;
     }
     Ok(true)
@@ -3455,7 +3618,11 @@ pub fn sync_codex_wsl_endpoint(ctx: &ApplyContext) -> anyhow::Result<bool> {
 }
 
 fn sync_codex_wsl_endpoint_locked(ctx: &ApplyContext) -> anyhow::Result<bool> {
-    let gateway = ctx.gateway.load()?;
+    let gateway = ctx
+        .gateway
+        .load()?
+        .with_extension_providers()
+        .into_agent_scope(&ToolId::Codex);
     let Some(binding) = gateway.active_binding(&ToolId::Codex).cloned() else {
         return Ok(false);
     };
@@ -4023,6 +4190,7 @@ pub fn copy_claude_provider(provider: &ClaudeProvider) -> anyhow::Result<RelayPr
         disable_tool_search: None,
         local_compaction_prompt_at_end: None,
         multi_agent: None,
+        max_output_tokens: None,
         custom_headers: None,
     }, Vec::new())?;
     if bearer {
@@ -4087,6 +4255,7 @@ pub fn copy_grok_profile(
         disable_tool_search: None,
         local_compaction_prompt_at_end: None,
         multi_agent: None,
+        max_output_tokens: None,
         custom_headers: None,
     }, Vec::new())?;
     if !windows.is_empty() {
@@ -4423,6 +4592,9 @@ pub struct ProviderInput {
     /// 供应商级 Multi-Agent 子代理协议默认（"" 自动 / "v1" / "v2"）（#3486）；不传表示不改。
     #[serde(default)]
     pub multi_agent: Option<String>,
+    /// 供应商默认最大输出 tokens：不传表示不改（编辑时保留原值），`Some(0)` 表示清除，正整数表示显式上限。
+    #[serde(default)]
+    pub max_output_tokens: Option<u64>,
     /// 自定义请求头（#3075）；不传表示不改（编辑时保留原来的）。敏感头没改时回传 `keep`。
     #[serde(default)]
     pub custom_headers: Option<Vec<crate::gateway::provider_headers::ProviderHeaderInput>>,
@@ -4508,6 +4680,7 @@ fn build_relay(
         .as_deref()
         .map(clean_multi_agent)
         .unwrap_or_default();
+    relay.anthropic_max_tokens = input.max_output_tokens.unwrap_or(0);
     // 存盘前的规范化会再按 relay_headers 校验一次。
     relay.custom_headers = custom_headers;
     if keys.len() > 1 {
@@ -4565,11 +4738,15 @@ fn add_provider_with(
 ) -> anyhow::Result<(GatewaySettings, String)> {
     let _guard = AGENT_CONFIG_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     store.update(|gateway| {
-        // 登录得到的账号名里带邮箱，短名用来源（如 `login:chatgpt` → `chatgpt`）更干净。
-        let slug_base = source
-            .strip_prefix("login:")
-            .unwrap_or(&relay.name)
-            .to_string();
+        // 登录或导入 auth.json 得到的账号名里带邮箱，短名统一用来源（如 `login:chatgpt` / `import:auth_json` → `chatgpt`）更干净且不暴露邮箱。
+        let slug_base = if source == "import:auth_json" {
+            "chatgpt".to_string()
+        } else {
+            source
+                .strip_prefix("login:")
+                .unwrap_or(&relay.name)
+                .to_string()
+        };
         relay.id = gateway.unique_slug(&slug_base, false);
         let id = relay.id.clone();
         let mut provider = GatewayProvider::new(relay, source);
@@ -4637,6 +4814,7 @@ pub fn create_provider_owned(
             provider.price = clean_price(input.price.clone());
             provider.model_prices =
                 clean_model_prices(input.model_prices.clone().unwrap_or_default());
+            provider.max_output_tokens = input.max_output_tokens.filter(|value| *value > 0);
             provider.proxy = proxy;
             provider.subscription_policy = input
                 .subscription_policy
@@ -4724,6 +4902,10 @@ fn update_provider_in(
         if let Some(value) = input.multi_agent.as_deref() {
             provider.relay.multi_agent = clean_multi_agent(value);
         }
+        if let Some(value) = input.max_output_tokens {
+            provider.max_output_tokens = (value > 0).then_some(value);
+            provider.relay.anthropic_max_tokens = value;
+        }
         if input.price.is_some() {
             provider.price = clean_price(input.price.clone());
         }
@@ -4769,9 +4951,21 @@ fn update_provider_in(
         relay.active_api_key_id = provider.relay.active_api_key_id.clone();
         relay.api_key = provider.relay.api_key.clone();
     }
-    // 原来的 User-Agent、Anthropic 鉴权方式这些高级设置保留（请求头见上面）。
+    // 原来的 User-Agent、Anthropic 鉴权方式等高级设置保留（请求头见上面）。
     relay.user_agent = provider.relay.user_agent.clone();
     relay.anthropic_auth_header = provider.relay.anthropic_auth_header.clone();
+    relay.anthropic_prompt_cache = provider.relay.anthropic_prompt_cache;
+    relay.anthropic_impersonate_claude_code = provider.relay.anthropic_impersonate_claude_code;
+    relay.anthropic_thinking_mode = provider.relay.anthropic_thinking_mode.clone();
+    match input.max_output_tokens {
+        Some(value) => {
+            provider.max_output_tokens = (value > 0).then_some(value);
+            relay.anthropic_max_tokens = value;
+        }
+        None => {
+            relay.anthropic_max_tokens = provider.relay.anthropic_max_tokens;
+        }
+    }
     // 按模型的思考等级等模型资料与每模型协议覆盖也保留（#3712）。
     relay.model_metadata = provider.relay.model_metadata.clone();
     relay.model_protocols = provider.relay.model_protocols.clone();
@@ -5221,6 +5415,35 @@ pub fn set_provider_windows(
             .filter(|(model, window)| !model.is_empty() && *window > 0)
             .collect();
         provider.context_window = fallback.filter(|window| *window > 0);
+        Ok(())
+    })?;
+    store.load()
+}
+
+/// 供应商的最大输出 tokens：按模型的（键是上游模型名）和其余模型用的默认值。0 或不写表示不设。
+/// 会写进 Agent 模型目录，并在请求转发到上游时生效；保存后由调用方刷新 Agent 配置。
+pub fn set_provider_max_output_tokens(
+    store: &GatewayStore,
+    id: &str,
+    models: BTreeMap<String, u64>,
+    fallback: Option<u64>,
+) -> anyhow::Result<GatewaySettings> {
+    store.update(|gateway| {
+        let Some(provider) = gateway
+            .providers
+            .iter_mut()
+            .find(|provider| provider.relay.id == id)
+        else {
+            bail!("供应商不存在：{id}");
+        };
+        crate::gateway::codex_link::ensure_unlinked(provider)?;
+        provider.model_max_output_tokens = models
+            .into_iter()
+            .map(|(model, limit)| (model.trim().to_string(), limit))
+            .filter(|(model, limit)| !model.is_empty() && *limit > 0)
+            .collect();
+        provider.max_output_tokens = fallback.filter(|limit| *limit > 0);
+        provider.relay.anthropic_max_tokens = provider.max_output_tokens.unwrap_or(0);
         Ok(())
     })?;
     store.load()
@@ -6053,6 +6276,22 @@ pub fn reorder_auto_group_members(
             })
             .collect();
         gateway.auto_groups.insert(key, settings);
+        Ok(())
+    })?;
+    Ok(gateway)
+}
+
+/// 清空所有自动组设置的自定义成员顺序，使自动组恢复按共享供应商顺序排列。
+/// 保留权重、路由方式、会话固定、隐藏状态、隐藏成员、手动选中及未知字段；
+/// 清空后等于默认值的自动组记录会被移除。用户自建组与各 Agent 的组不受影响。
+pub fn sync_auto_groups_to_provider_order(
+    store: &GatewayStore,
+) -> anyhow::Result<GatewaySettings> {
+    let (gateway, ()) = store.update(|gateway| {
+        gateway.auto_groups.retain(|_, settings| {
+            settings.member_order.clear();
+            *settings != AutoGroupSettings::default()
+        });
         Ok(())
     })?;
     Ok(gateway)
@@ -6907,6 +7146,7 @@ mod tests {
                 disable_tool_search: None,
                 local_compaction_prompt_at_end: None,
                 multi_agent: None,
+                max_output_tokens: None,
                 custom_headers: None,
             },
             "",
@@ -6961,6 +7201,7 @@ mod tests {
                 disable_tool_search: None,
                 local_compaction_prompt_at_end: None,
                 multi_agent: None,
+                max_output_tokens: None,
                 custom_headers: None,
             },
             "",

@@ -853,8 +853,15 @@
   function installCodexPlusLocaleWatcher() {
     if (codexPlusLocaleWatcherInstalled || typeof MutationObserver !== "function" || !document?.documentElement) return;
     codexPlusLocaleWatcherInstalled = true;
+    try {
+      window.__codexPlusLocaleWatcherCleanup?.();
+    } catch {}
     let last = codexPlusCurrentLocale();
-    new MutationObserver(() => {
+    const observer = new MutationObserver(() => {
+      if (!codexPlusInjectionStillCurrent()) {
+        observer.disconnect();
+        return;
+      }
       const next = codexPlusCurrentLocale();
       if (next === last) return;
       last = next;
@@ -869,7 +876,16 @@
         });
       }
       codexPlusEmitExtensionEvent("locale/change", [{ locale: next }]);
-    }).observe(document.documentElement, { attributes: true, attributeFilter: ["lang"] });
+    });
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ["lang"] });
+    const cleanup = () => {
+      observer.disconnect();
+      codexPlusLocaleWatcherInstalled = false;
+      if (window.__codexPlusLocaleWatcherCleanup === cleanup) {
+        window.__codexPlusLocaleWatcherCleanup = null;
+      }
+    };
+    window.__codexPlusLocaleWatcherCleanup = cleanup;
   }
 
   /** 拓展包的清单（Rust 侧写进脚本状态记录）；单文件脚本没有清单。 */
@@ -927,7 +943,32 @@
     const cursors = new Map();
     // callId → { name, arguments }：tools/result 要带上调用时的工具名与参数。
     const calls = new Map();
-    let primed = false;
+    // 只初始化启动时就存在的会话。尾部读取失败保留待初始化标识，不能从 0 回放旧事件。
+    let initial = null;
+    const subscribedAt = Date.now();
+    const cursorFromTail = async (id, updatedAt, previous) => {
+      let page = await query.listEvents(id, { fromEnd: true, limit: 1 });
+      if (!Array.isArray(page)) throw new Error("invalid event tail");
+      const end = page.length ? page[0].seq + 1 : 0;
+      if (previous && end >= previous.next) return previous;
+      const since = previous?.since ?? subscribedAt;
+      let next = end;
+      // 分批预热或重试期间可能已写入新事件。仅在尾部时间可确认时向前找订阅边界。
+      // 用正向绝对偏移分页，读取期间继续追加也不会推动已读页的位置。
+      while (next > 0 && !stopped && stillCurrent()) {
+        for (let i = page.length - 1; i >= 0; i--) {
+          const event = page[i];
+          if (event.seq !== next - 1) throw new Error("event sequence changed");
+          if (!(Date.parse(event.time) >= since)) break;
+          next--;
+        }
+        if (!next || next !== page[0].seq) break;
+        const limit = Math.min(next, 32);
+        page = await query.listEvents(id, { offset: next - limit, limit });
+        if (!Array.isArray(page) || page.length !== limit) throw new Error("event page changed");
+      }
+      return next === end ? { updatedAt, next, since, checkedAt: Date.now() } : { updatedAt: null, next, since };
+    };
     // 会话列表的变化比会话内容慢一个量级：每轮都拉一次 listSessions 等于两秒一次全量，
     // 实测把 /extensions/history 顶到 137 次/分钟。活跃时每 6 秒刷新，空闲时再降频。
     let cachedSessions = null;
@@ -950,6 +991,8 @@
       if (stopped || !stillCurrent() || !codexPlusWantsSessionWatch()) return stop();
       let changed = false;
       let failed = false;
+      let warmed = false;
+      let deferred = false;
       try {
         const refreshList = scheduler
           ? Date.now() - lastListAt >= (idleRounds >= 4 && !scheduler.active() ? 15000 : 6000)
@@ -957,53 +1000,86 @@
         if (!cachedSessions || refreshList) {
           cachedSessions = await query.listSessions({ limit: 20 });
           lastListAt = Date.now();
+          if (!initial) initial = new Map((cachedSessions || []).map((session) => [session.id, 0]));
         }
         round += 1;
         // 只有正在看的会话需要每轮实时读；其余会话按更新时间变化再读（精度到秒）。
         // 原来对前 3 个会话无条件读，等于每轮固定 3 次桥往返，是空转的大头。
         const activeId = codexPlusCurrentSessionId();
-        for (const session of cachedSessions || []) {
+        // 活跃会话优先。其余旧会话每拍只建立一个游标，避免首次加载连读二十份长日志。
+        const sessions = cachedSessions || [];
+        const ordered = scheduler && initial?.size && activeId
+          ? [...sessions].sort((a, b) => Number(b.id === activeId) - Number(a.id === activeId))
+          : sessions;
+        for (const session of ordered) {
           if (stopped || !stillCurrent()) return stop();
           let cursor = cursors.get(session.id);
-          if (!cursor) {
-            if (primed) codexPlusEmitExtensionEvent("agent/created", [{ agent: codexPlusAgentDescriptor(session.id), source: "startup" }]);
-            let next = 0;
-            if (!primed) {
-              const tail = await query.listEvents(session.id, { fromEnd: true, limit: 1 }).catch(() => []);
-              next = tail.length ? tail[0].seq + 1 : 0;
+          if (!cursor && initial?.has(session.id)) {
+            if (Date.now() < initial.get(session.id)) continue;
+            if (scheduler && warmed) {
+              deferred = true;
+              continue;
             }
-            cursor = { updatedAt: primed ? null : session.updatedAt, next };
+            warmed = true;
+            try {
+              cursor = await cursorFromTail(session.id, session.updatedAt);
+            } catch {
+              initial.set(session.id, Date.now() + 15000);
+              continue;
+            }
+            if (stopped || !stillCurrent() || !codexPlusWantsSessionWatch()) return stop();
+            initial.delete(session.id);
             cursors.set(session.id, cursor);
-            if (!primed) continue;
+            if (cursor.checkedAt != null) continue;
+          }
+          if (!cursor) {
+            codexPlusEmitExtensionEvent("agent/created", [{ agent: codexPlusAgentDescriptor(session.id), source: "startup" }]);
+            cursor = { updatedAt: null, next: 0 };
+            cursors.set(session.id, cursor);
           }
           const isActive = Boolean(activeId) && session.id === activeId;
           if (!isActive && cursor.updatedAt === session.updatedAt) continue;
+          if (scheduler && initial?.size && cursor.checkedAt != null
+              && Date.now() - cursor.checkedAt < 1500) continue;
           let events;
           try {
-            events = await query.readEventsSince({ sessionId: session.id, seq: cursor.next, limit: 200 });
+            const read = () => query.readEventsSince({ sessionId: session.id, seq: cursor.next, limit: 200 });
+            events = await read();
+            // 仅当会话更新却读不到增量时检查轮转，避免截短后一直等待旧序号。
+            if (!events?.length && cursor.next > 0 && cursor.updatedAt != null && cursor.updatedAt !== session.updatedAt) {
+              const reset = await cursorFromTail(session.id, session.updatedAt, cursor);
+              if (reset !== cursor) {
+                cursor = reset;
+                cursors.set(session.id, cursor);
+                if (cursor.checkedAt == null) events = await read();
+              }
+            }
           } catch {
             failed = true;
             continue;
           }
           if (stopped || !stillCurrent() || !codexPlusWantsSessionWatch()) return stop();
           // 读失败或还有下一页时不推进非活跃会话的时间戳，否则会漏掉剩余事件。
+          cursor.checkedAt = Date.now();
           cursor.updatedAt = events?.length >= 200 ? null : session.updatedAt;
           for (const event of events || []) {
-            changed = true;
+            if (isActive || !activeId) changed = true;
             cursor.next = event.seq + 1;
+            const time = Date.parse(event.time);
+            if (Number.isFinite(time)) cursor.since = Math.max(cursor.since ?? subscribedAt, time + 1);
             codexPlusEmitExtensionEvent("session/event", [event, { sessionId: session.id }]);
             const status = codexPlusSessionStatusOf(event);
             if (status) codexPlusEmitExtensionEvent("agent/status", [{ sessionId: session.id, ...status }]);
             codexPlusEmitSessionNotices(session.id, event, calls);
           }
         }
-        primed = true;
       } catch { failed = true; }
       if (stopped || !stillCurrent() || !codexPlusWantsSessionWatch()) return stop();
       if (scheduler) {
-        idleRounds = changed || scheduler.active() ? 0 : idleRounds + 1;
         if (changed) scheduler.noteTurn();
-        return failed ? 15000 : idleRounds >= 4 ? 10000 : 1500;
+        if (deferred && !failed) return 150;
+        idleRounds = changed || scheduler.active() ? 0 : idleRounds + 1;
+        return failed ? { retryMs: 15000 } : idleRounds >= 4 ? 10000 : 1500;
       }
       codexPlusSessionWatcher = setTimeout(tick, document.hidden ? 30000 : 1500);
     };
@@ -1136,7 +1212,7 @@
             // 转发失败（例如内核尚未初始化）不能影响 Codex 自己的通知处理。
             try {
               if (method === "turn/started" || method === "turn/completed" || method === "item/started") {
-                window.__codexPlusReadScheduler?.noteTurn();
+                window.__codexPlusReadScheduler?.noteTurn(method);
               }
               codexPlusEmitExtensionEvent(`codex/${method}`, [params, { method }]);
             } catch {}
@@ -1368,11 +1444,13 @@
     // 几类（命令 cmd-<名字>、主题 theme-<id>、带 definition.id 的设置分区）靠 instanceId 在那边补同样的后缀；
     // 「每个拓展一个」的设置面板靠它认出多实例。单实例时不带 instanceId，id 与以前完全一样。
     const instanceId = manifest?.instance?.id;
+    const isBuiltinOwner = typeof scriptKey === "string" && scriptKey.startsWith("builtin:");
     const registerOptions = (itemOptions) => ({
       ...(itemOptions || {}),
       ...(instanceId && itemOptions?.id ? { id: `${itemOptions.id}@${instanceId}` } : {}),
       ...(instanceId ? { instanceId } : {}),
       scriptKey,
+      ...(isBuiltinOwner && typeof codexPlusBuiltinContextToken !== "undefined" ? { [codexPlusBuiltinContextToken]: true } : {}),
     });
     // 按拓展隔离的本地存储：键名自动带拓展 id 前缀，值按 JSON 存取。
     const storagePrefix = `codexpp:ext:${extensionId}:`;

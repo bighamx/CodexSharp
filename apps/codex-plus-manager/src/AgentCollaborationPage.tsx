@@ -13,7 +13,7 @@ import { agentQueueState, DEFAULT_MAX_CONCURRENT_TASKS_LIMIT, normalizeConcurren
 import { groupDisplayName, groupsForAgent, type GatewayResult } from "./gateway-model";
 import { publishGatewayPayload, useGatewayPayload } from "./gateway-store";
 import { intlLocale, t, tf } from "./i18n";
-import { errorText } from "./lib/utils";
+import { errorText, homePath } from "./lib/utils";
 import { usePolling } from "./use-polling";
 import { isWindowVisible } from "./window-visibility";
 import "./AgentCollaborationPage.css";
@@ -52,6 +52,7 @@ type TaskRecord = {
   role?: AgentRole | null;
   roleMapped?: boolean;
   modelGroup?: string | null;
+  cliModel?: string | null;
   requiresApproval?: boolean;
 };
 type Snapshot = {
@@ -74,6 +75,8 @@ const defaultConfig = (): CollaborationConfig => ({
     { id: "deepseek", name: "DeepSeek Harness", executable: "", enabled: false, model: "", reuseSavedAuth: false, maxConcurrentTasks: 1 },
     { id: "claude", name: "Claude Code", executable: "", enabled: false, model: "", reuseSavedAuth: false, maxConcurrentTasks: 1 },
     { id: "antigravity", name: "Google Antigravity", executable: "", enabled: false, model: "", reuseSavedAuth: false, maxConcurrentTasks: 1 },
+    { id: "workbuddy", name: "WorkBuddy Code", executable: "", enabled: false, model: "", reuseSavedAuth: false, maxConcurrentTasks: 1 },
+    { id: "trae", name: "TRAE CLI", executable: "", enabled: false, model: "", reuseSavedAuth: false, maxConcurrentTasks: 1 },
   ],
   maxRuntimeMinutes: defaultMaxRuntimeMinutes,
 });
@@ -478,6 +481,21 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
       setNotice(byRole ? t("任务已提交，等待批准。") : targetQueue.willQueue ? t("任务已提交并进入排队，前面的任务结束后自动启动。") : t("任务已提交，可在下方查看执行状态。"));
     });
   };
+  const approveSelected = async (task: TaskRecord) => {
+    const approved = () => setNotice(t("任务已批准，正在排队启动。"));
+    if (task.cliModel == null) {
+      await mutate("approve", { id: task.id }, approved);
+      return;
+    }
+    const accepted = await appConfirm(
+      tf("将问题发送给 {0} 的 {1}。使用该 CLI 的本机登录，可能消耗积分或产生费用。仅发送已核对的内容。", [agentName(task.agentId), task.cliModel]),
+      { title: t("单次模型问答"), confirmText: t("批准并启动") },
+    );
+    if (accepted) {
+      await mutate("approve_model", { id: task.id, agentId: task.agentId, model: task.cliModel }, approved);
+    }
+  };
+
   const continueTask = (task: TaskRecord) => {
     setContinueTaskId(task.id);
     setAgentId(task.agentId);
@@ -534,7 +552,7 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
         <RefreshCw size={14} className={refreshing ? "agent-collaboration-spin" : ""} />{refreshing ? t("刷新中…") : t("刷新")}
       </button>
     </TopbarActions>
-    <div className="mg-segmented collaboration-mode" role="group" aria-label={t("协作方式")}>
+    <div className="tp-tabs collaboration-mode" role="group" aria-label={t("协作方式")}>
       <button type="button" aria-pressed={!discussion} data-active={!discussion} onClick={() => setDiscussion(false)}>
         {t("委派任务")}{hasUnfinishedTasks ? ` · ${t("执行中")}` : ""}
       </button>
@@ -670,11 +688,16 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
           const stateText = !savedPath ? t("路径尚未保存") : availability?.recovered ? t("已保存的路径已失效（桌面版更新后版本目录会变化），本次自动使用当前 CLI；清空路径保存可一直自动查找") : available === true ? t("已找到 CLI 文件") : availability?.configuredMissing ? t("已保存的路径不存在；清空路径保存可自动查找，或重新填写") : available === false ? t("未找到 CLI 文件") : agent.executable.trim() ? t("已配置，执行任务时验证") : t("留空自动查找已安装的 CLI");
           const stateTone = available === false || availability?.configuredMissing ? "warn" : available === true && !availability?.recovered ? "ok" : availability?.recovered ? "warn" : "neutral";
           const expanded = agent.enabled && openAgentId === agent.id;
+          const clientHint = agent.id === "workbuddy"
+            ? t("用 codebuddy 在指定目录回答问题，禁用内置工具。任务交给该 CLI，按其登录账户和模型计费。")
+            : agent.id === "trae"
+              ? t("用 traecli 在指定目录做只读分析。任务交给该 CLI，按其登录账户和模型计费。")
+              : null;
           const summary = [groupDisplayName(payload, agent.model) ?? (agent.model.trim() || (agent.id === "deepseek" ? "" : t("默认模型"))), agent.maxConcurrentTasks > 1 ? tf("同时 {0} 个", [agent.maxConcurrentTasks]) : ""].filter(Boolean).join(" · ");
           return <div className="cx-collab-agent" data-open={expanded || undefined} key={agent.id}>
             <CxRow
               badges={agent.enabled || available === false ? <CxBadge tone={stateTone} title={stateText}>{available === true && !availability?.recovered ? t("已找到 CLI") : available === false ? t("未找到 CLI") : availability?.recovered ? t("已自动改用当前 CLI") : !savedPath ? t("未保存") : t("待验证")}</CxBadge> : null}
-              detail={<>{availability?.path ? <code className="cx-set-path" title={availability.path}>{availability.path.replace(/^\/Users\/[^/]+(?=\/|$)/, "~").replace(/^\/home\/[^/]+(?=\/|$)/, "~").replace(/^[A-Za-z]:\\Users\\[^\\]+(?=\\|$)/, "~")}</code> : stateText}{agent.enabled && summary && !expanded ? <span className="cx-collab-summary"> · {summary}</span> : null}</>}
+              detail={!agent.enabled && clientHint ? clientHint : <>{availability?.path ? <code className="cx-set-path" title={availability.path}>{homePath(availability.path)}</code> : stateText}{agent.enabled && summary && !expanded ? <span className="cx-collab-summary"> · {summary}</span> : null}</>}
               muted={!agent.enabled}
               onClick={agent.enabled ? () => setOpenAgentId(expanded ? "" : agent.id) : undefined}
               title={agent.name}
@@ -694,7 +717,10 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
             </CxRow>
             {/* 关着的子 Agent 只留标题行；打开并展开后再显示它的路径、模型和并发。 */}
             {expanded ? <div className="cx-collab-agent-body">
-              <CxRow detail={agent.id === "antigravity" ? t("官方 agy CLI；协议在任务启动前检查，不是桌面快捷方式") : t("留空自动查找已安装的 CLI")} title={t("可执行文件路径")}>
+              <CxRow
+                detail={clientHint ? <>{clientHint} {t("其他 Agent 还可用 ask_model 指定模型单次提问。每次须手动批准，使用独立临时目录。")}</> : (agent.id === "antigravity" ? t("官方 agy CLI；协议在任务启动前检查，不是桌面快捷方式") : t("留空自动查找已安装的 CLI"))}
+                title={t("可执行文件路径")}
+              >
                 <input className="cx-collab-input" id={`agent-collaboration-path-${agent.id}`} aria-label={tf("{0} 可执行文件路径", [agent.name])} value={agent.executable} disabled={!snapshot || busy === "save_config"} placeholder={availability?.path || t("自动查找")} spellCheck={false} autoCapitalize="off" autoCorrect="off" onChange={(event) => editAgent(agent.id, { executable: event.target.value })} onBlur={saveOnBlur} />
               </CxRow>
               <CxRow
@@ -948,7 +974,7 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
                   >
                     <span className="agent-collaboration-task-title"><strong>{agentName(task.agentId)}</strong><span className="agent-collaboration-status" data-status={task.status}>{statusLabel(task.status)}</span></span>
                     <span className="agent-collaboration-task-prompt">{task.prompt}</span>
-                    <small>{formatTime(task.createdAtMs)}{task.role ? ` · ${roleLabels[task.role]}` : ""}{task.roleMapped ? ` · ${t("角色映射")}` : ""}{task.modelGroup ? ` · group/${task.modelGroup}` : ""}{task.parentTaskId ? ` · ${t("续聊")}` : ""}</small>
+                    <small>{formatTime(task.createdAtMs)}{task.cliModel ? ` · ${task.cliModel}` : ""}{task.role ? ` · ${roleLabels[task.role]}` : ""}{task.roleMapped ? ` · ${t("角色映射")}` : ""}{task.modelGroup ? ` · group/${task.modelGroup}` : ""}{task.parentTaskId ? ` · ${t("续聊")}` : ""}</small>
                   </button>
                 </li>
               );
@@ -958,7 +984,7 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
             <div className="agent-collaboration-detail-head"><div><h3>{agentName(selected.agentId)}</h3><span className="agent-collaboration-status" data-status={selected.status} role="status">{selected.cancelRequested && unfinished(selected) ? t("正在取消…") : statusLabel(selected.status)}</span></div><div className="agent-collaboration-detail-actions">
               {selected.status === "awaiting_approval" ? (
                 <>
-                  <button type="button" className="cx-primary" disabled={Boolean(busy)} onClick={() => void mutate("approve", { id: selected.id }, () => setNotice(t("任务已批准，正在排队启动。")))}><Check size={13} />{busy === "approve" ? t("批准中…") : t("批准并启动")}</button>
+                  <button type="button" className="cx-primary" disabled={Boolean(busy)} onClick={() => void approveSelected(selected)}><Check size={13} />{busy === "approve" || busy === "approve_model" ? t("批准中…") : t("批准并启动")}</button>
                   <button type="button" className="cx-secondary" disabled={Boolean(busy)} onClick={() => void mutate("reject", { id: selected.id }, () => setNotice(t("任务已拒绝，未启动。")))}><X size={13} />{t("拒绝")}</button>
                 </>
               ) : unfinished(selected) ? (
@@ -989,7 +1015,9 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
               )}
             </div></div>
             <dl className="agent-collaboration-task-meta">
-              <dt>{t("工作目录")}</dt><dd>{selected.cwd}</dd>
+              {selected.cliModel ? (
+                <><dt>{t("单次模型问答")}</dt><dd>{selected.cliModel} · {t("在临时目录运行，须手动批准")}</dd></>
+              ) : <><dt>{t("工作目录")}</dt><dd>{selected.cwd}</dd></>}
               {selected.role && <><dt>{t("角色")}</dt><dd>{roleLabels[selected.role]}</dd></>}
               {selected.roleMapped && selected.role && <><dt>{t("角色映射")}</dt><dd>{roleLabels[selected.role]} → {agentName(selected.agentId)} ({selected.agentId})</dd></>}
               {selected.modelGroup && <><dt>{t("模型组快照")}</dt><dd>group/{selected.modelGroup}</dd></>}

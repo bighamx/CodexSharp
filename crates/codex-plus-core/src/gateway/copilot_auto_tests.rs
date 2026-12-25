@@ -115,10 +115,12 @@ async fn student_fusion_selection_and_chat_use_the_same_account_without_persisti
         relay,
         upstream_model: FUSION.into(),
         window: None,
+        max_output_tokens: None,
         limits: Default::default(),
         key: KeyRef {
             relay_id: "fixture".into(),
             key_id: String::new(),
+            purpose: Default::default(),
             fingerprint: 0,
         },
     };
@@ -290,10 +292,12 @@ async fn missing_session_cannot_trigger_model_lookup_or_manual_fallback() {
         relay: provider.relay,
         upstream_model: FUSION.into(),
         window: None,
+        max_output_tokens: None,
         limits: Default::default(),
         key: KeyRef {
             relay_id: "no-session".into(),
             key_id: String::new(),
+            purpose: Default::default(),
             fingerprint: 0,
         },
     };

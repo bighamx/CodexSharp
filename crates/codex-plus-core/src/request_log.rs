@@ -39,12 +39,27 @@ impl CapturePositions {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(error) => return Err(error),
         };
-        let mut state: Self = serde_json::from_slice(&data)?;
+        let mut state: Self = match serde_json::from_slice(&data) {
+            Ok(state) => state,
+            Err(_) => {
+                // 损坏的 .captures 文件不能永久阻塞日志裁剪或清空；推进 generation 令旧快照失效并自愈。
+                let reset = Self {
+                    generation: 1,
+                    ..Self::default()
+                };
+                let _ = reset.save(path);
+                return Ok(reset);
+            }
+        };
         // 每个槽位由采集器持锁到退出。进程异常退出后可重新取得锁，旧进度即失效。
         for id in state.committed.keys().copied().collect::<Vec<_>>() {
             let lease = open_log_lock(path, &format!("capture-{id}"))?;
             match fs2::FileExt::try_lock_exclusive(&lease) {
-                Ok(()) => { state.committed.remove(&id); }
+                Ok(()) => {
+                    // 探测取得的旧槽位可能马上在 new 中重用，不让派生进程的副本延长探测锁。
+                    fs2::FileExt::unlock(&lease)?;
+                    state.committed.remove(&id);
+                }
                 Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {}
                 Err(error) => return Err(error),
             }
@@ -99,6 +114,14 @@ pub struct RequestLogCapture {
     _lease: std::fs::File,
 }
 
+#[cfg(unix)]
+impl Drop for RequestLogCapture {
+    fn drop(&mut self) {
+        // 清晰结束采集器的租期。仅关闭本句柄会让 fork 时继承的副本继续持有 flock。
+        let _ = fs2::FileExt::unlock(&self._lease);
+    }
+}
+
 impl RequestLogCapture {
     pub fn new(path: PathBuf) -> std::io::Result<Self> {
         let _guard = lock_request_log()?;
@@ -107,9 +130,10 @@ impl RequestLogCapture {
         let id = (0..).find(|id| !positions.committed.contains_key(id)).unwrap();
         let lease = open_log_lock(&path, &format!("capture-{id}"))?;
         fs2::FileExt::try_lock_exclusive(&lease)?;
+        let capture = Self { path, id, _lease: lease };
         positions.committed.insert(id, 0);
-        positions.save(&path)?;
-        Ok(Self { path, id, _lease: lease })
+        positions.save(&capture.path)?;
+        Ok(capture)
     }
 
     /// SQLite 提交后才更新可回收位置，按所有采集器已保存的前缀裁剪。
@@ -238,6 +262,18 @@ pub struct RequestTrace {
     /// 每次自动重试前的失败尝试摘要。
     #[serde(default)]
     pub attempt_details: Vec<RequestAttemptDetail>,
+    /// 发往上游的 JSON 请求体字节数（未压缩，#3879）。只记数字。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_body_bytes: Option<u64>,
+    /// 请求体里内联 base64 图片的张数（没有图片时为空）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_image_count: Option<u32>,
+    /// 内联图片 data URL 的总字节数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_image_bytes: Option<u64>,
+    /// 上游回 413 后是否用压小的请求体重发过；没有做过 413 自救时为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_shrunk: Option<bool>,
 }
 
 /// 仅保留固定用途，不把原始任务元数据或历史消息写入日志。
@@ -349,6 +385,18 @@ pub struct RequestLogEntry {
     /// 网关模式下发起请求的 Agent（claude / grok）；Codex 直连代理的旧记录为空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// 发往上游的 JSON 请求体字节数（未压缩，#3879）。只记数字，不记内容。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_body_bytes: Option<u64>,
+    /// 请求体里内联 base64 图片的张数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_image_count: Option<u32>,
+    /// 内联图片 data URL 的总字节数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_image_bytes: Option<u64>,
+    /// 上游回 413 后是否用压小的请求体重发过。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_shrunk: Option<bool>,
 }
 
 impl RequestTrace {
@@ -359,6 +407,23 @@ impl RequestTrace {
 }
 
 impl RequestLogEntry {
+    /// 把请求轨迹里的请求体大小 / 内联图片 / 413 缩小重发标记拷到日志条目上（#3879）。
+    /// 轨迹里没有的字段不清掉已有值。
+    pub(crate) fn apply_payload_stats(&mut self, trace: &RequestTrace) {
+        self.request_body_bytes = trace.request_body_bytes.or(self.request_body_bytes);
+        self.inline_image_count = trace.inline_image_count.or(self.inline_image_count);
+        self.inline_image_bytes = trace.inline_image_bytes.or(self.inline_image_bytes);
+        self.payload_shrunk = trace.payload_shrunk.or(self.payload_shrunk);
+    }
+
+    /// 从另一条快照补上这里还没有的请求体统计。
+    fn merge_payload_stats_from(&mut self, other: &RequestLogEntry) {
+        self.request_body_bytes = self.request_body_bytes.or(other.request_body_bytes);
+        self.inline_image_count = self.inline_image_count.or(other.inline_image_count);
+        self.inline_image_bytes = self.inline_image_bytes.or(other.inline_image_bytes);
+        self.payload_shrunk = self.payload_shrunk.or(other.payload_shrunk);
+    }
+
     pub fn new_id(started_at_ms: u64) -> String {
         let sequence = ENTRY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         format!("{started_at_ms}-{sequence}")
@@ -543,6 +608,9 @@ pub fn finish_request(entry: &RequestLogEntry) {
     }
     let logged = recorded.map(|recorded| {
         let mut logged = entry.clone();
+        // 请求体统计由协议代理直接写进进行中条目（#3879），调用方快照里没有时从这里补。
+        // 要在下面按字段移走 recorded 之前做。
+        logged.merge_payload_stats_from(&recorded);
         logged.context_summary = logged.context_summary.or(recorded.context_summary);
         logged.route = logged.route.or(recorded.route);
         logged.locally_rejected |= recorded.locally_rejected;
@@ -590,7 +658,18 @@ pub fn update_running(entry: &RequestLogEntry) {
         updated.route = current.route.take().or(updated.route);
         updated.locally_rejected |= current.locally_rejected;
         updated.context_summary = current.context_summary.take().or(updated.context_summary);
+        updated.merge_payload_stats_from(current);
         *current = updated;
+    }
+}
+
+/// 协议代理算出请求体大小 / 内联图片 / 413 缩小重发后写进进行中条目（#3879）。
+/// 只有数字；结束时 [`finish_request`] 会把它们带进落盘的日志。
+pub(crate) fn update_running_payload_stats(id: &str, trace: &RequestTrace) {
+    if let Ok(mut live) = live_requests().lock()
+        && let Some(entry) = live.get_mut(id)
+    {
+        entry.apply_payload_stats(trace);
     }
 }
 
@@ -1533,6 +1612,9 @@ fn usage_from_responses_usage(usage: &Value) -> Option<RequestUsage> {
     let cache_creation = usage
         .get("cache_creation_input_tokens")
         .and_then(Value::as_u64);
+    let total_input_tokens = input_tokens
+        .checked_add(cache_read.unwrap_or(0))?
+        .checked_add(cache_creation.unwrap_or(0))?;
     let cached_tokens = cache_read.or_else(|| {
         usage
             .pointer("/input_tokens_details/cached_tokens")
@@ -1543,7 +1625,7 @@ fn usage_from_responses_usage(usage: &Value) -> Option<RequestUsage> {
         .and_then(Value::as_u64)
         .unwrap_or(0);
     Some(RequestUsage {
-        input_tokens: input_tokens + cache_read.unwrap_or(0) + cache_creation.unwrap_or(0),
+        input_tokens: total_input_tokens,
         output_tokens,
         cached_tokens: cached_tokens.unwrap_or(0),
         cached_tokens_known: cached_tokens.is_some(),
@@ -1573,8 +1655,10 @@ pub fn usage_from_body_bytes(body: &[u8]) -> Option<RequestUsage> {
 /// 从单个 usage 对象里提取用量：Responses / Anthropic 的 input/output 字段与
 /// chat completions 的 prompt/completion 字段都认。流式转换器收尾时用它记账（#2803）。
 pub fn usage_from_usage_value(usage: &Value) -> Option<RequestUsage> {
-    if let Some(parsed) = usage_from_responses_usage(usage) {
-        return Some(parsed);
+    if usage.get("input_tokens").and_then(Value::as_u64).is_some()
+        && usage.get("output_tokens").and_then(Value::as_u64).is_some()
+    {
+        return usage_from_responses_usage(usage);
     }
     let input_tokens = usage
         .get("prompt_tokens")
@@ -1737,6 +1821,10 @@ mod tests {
             final_response_evidence: None,
             final_response_id: None,
             agent: None,
+            request_body_bytes: None,
+            inline_image_count: None,
+            inline_image_bytes: None,
+            payload_shrunk: None,
         }
     }
 
@@ -2420,6 +2508,26 @@ mod tests {
         assert!(logs.len() < 40, "裁剪后不应保留全部记录: {}", logs.len());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn inherited_descriptor_does_not_extend_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(REQUEST_LOG_FILE);
+        let capture = RequestLogCapture::new(path.clone()).unwrap();
+        let inherited = capture._lease.try_clone().unwrap();
+        let first = capture.id;
+        let other = RequestLogCapture::new(path.clone()).unwrap();
+        assert_ne!(other.id, first);
+        drop(capture);
+        // 仍活着的另一采集器不能被误回收，退出的槽位应可立即重新占用。
+        let next = RequestLogCapture::new(path.clone()).unwrap();
+        assert_eq!(next.id, first);
+        drop(inherited);
+        let probe = open_log_lock(&path, &format!("capture-{first}")).unwrap();
+        assert!(fs2::FileExt::try_lock_exclusive(&probe).is_err());
+        drop((next, other));
+    }
+
     #[test]
     fn shared_log_honors_foreign_capture_and_serializes_append_with_replace() {
         const TEST: &str = "request_log::tests::shared_log_honors_foreign_capture_and_serializes_append_with_replace";
@@ -2943,6 +3051,10 @@ mod tests {
             phase: Some("waiting".to_string()),
             state: Some("running".to_string()),
             agent: None,
+            request_body_bytes: None,
+            inline_image_count: None,
+            inline_image_bytes: None,
+            payload_shrunk: None,
             route: None,
             purpose: None,
             locally_rejected: false,
@@ -2964,5 +3076,72 @@ mod tests {
         assert!(!cancel_live_request("missing-id"));
         finish_request(&entry);
         assert!(!cancel_live_request("live-cancel-test-1"));
+    }
+
+    #[test]
+    fn corrupt_captures_file_recovers_for_trim_and_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(REQUEST_LOG_FILE);
+        let captures_path = path.with_added_extension("captures");
+        std::fs::write(&captures_path, b"{corrupt-json").unwrap();
+
+        let loaded = CapturePositions::load(&path).unwrap();
+        assert_eq!(loaded.generation, 1);
+        assert!(loaded.committed.is_empty());
+
+        // 损坏的 .captures 不应阻塞超限日志裁剪。
+        std::fs::write(&captures_path, b"not valid json").unwrap();
+        let filler = format!("{}\n", serde_json::to_string(&entry("filler")).unwrap());
+        std::fs::write(
+            &path,
+            filler.repeat(MAX_LOG_BYTES as usize / filler.len() + 1),
+        )
+        .unwrap();
+        append_request_log_at(&path, &entry("after-corrupt")).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() <= MAX_LOG_BYTES);
+
+        // 损坏的 .captures 也不应阻塞清空日志。
+        std::fs::write(&captures_path, b"\x00\xff{").unwrap();
+        clear_request_logs_at(&path).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn usage_from_responses_usage_handles_addition_overflow_safely() {
+        let overflow_read = json!({
+            "input_tokens": u64::MAX,
+            "output_tokens": 10,
+            "cache_read_input_tokens": 1
+        });
+        assert!(usage_from_responses_usage(&overflow_read).is_none());
+        assert!(usage_from_usage_value(&overflow_read).is_none());
+
+        let overflow_creation = json!({
+            "input_tokens": u64::MAX,
+            "output_tokens": 10,
+            "cache_creation_input_tokens": 1
+        });
+        assert!(usage_from_responses_usage(&overflow_creation).is_none());
+        assert!(usage_from_response_json(&json!({ "usage": overflow_creation })).is_none());
+        assert!(
+            usage_from_body_bytes(
+                serde_json::to_vec(&json!({ "usage": overflow_read }))
+                    .unwrap()
+                    .as_slice()
+            )
+            .is_none()
+        );
+
+        let normal = json!({
+            "input_tokens": 100,
+            "output_tokens": 20,
+            "cache_read_input_tokens": 30,
+            "cache_creation_input_tokens": 10
+        });
+        let parsed = usage_from_responses_usage(&normal).unwrap();
+        assert_eq!(parsed.input_tokens, 140);
+        assert_eq!(parsed.output_tokens, 20);
+        assert_eq!(parsed.cached_tokens, 30);
+        assert!(parsed.cached_tokens_known);
     }
 }

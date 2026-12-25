@@ -7,7 +7,7 @@
 //!
 //! 和真实请求不同的地方：不占限速名额（RPM / 并发）、不记 Key 冷却 / 停用 / 熔断、不记测速、
 //! 不改会话固定、不写路由动态、不记额度；也不经过网关的 HTTP 入口，
-//! 所以请求日志和用量统计里都没有这次测试。
+//! 所以请求日志和用量统计里都没有这次测试。只有本机单独选择复测恢复，才可能解除旧的模型限流。
 
 use std::time::{Duration, Instant};
 
@@ -71,6 +71,10 @@ pub struct ProbeResult {
     /// 探测绕过本地冷却。成功后只读本次实际凭据与模型的剩余时间，避免误判为对话已恢复。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cooldown_seconds: Option<u64>,
+    pub can_recover_rate_limit: bool,
+    pub rate_limit_recovered: bool,
+    #[serde(skip)]
+    pub completed: bool,
     /// 失败时上游的错误原文或本地错误（截断）。
     pub error: String,
     /// 本次用的 Key 的标识（同供应商详情里 Key 列表的标识）；不用 Key 的供应商为空。
@@ -87,7 +91,7 @@ pub struct ReportedModel {
     pub model: String,
 }
 
-fn observe_model(models: &mut Vec<ReportedModel>, source: &'static str, model: &str) {
+pub(super) fn observe_model(models: &mut Vec<ReportedModel>, source: &'static str, model: &str) {
     let model = model.trim();
     if model.is_empty() || model.len() > 512 || model.chars().any(char::is_control)
         || models.len() >= 12 || models.iter().any(|item| item.source == source && item.model == model)
@@ -97,7 +101,7 @@ fn observe_model(models: &mut Vec<ReportedModel>, source: &'static str, model: &
     models.push(ReportedModel { source, model: model.to_owned() });
 }
 
-fn observe_payload(models: &mut Vec<ReportedModel>, value: &Value) {
+pub(super) fn observe_payload(models: &mut Vec<ReportedModel>, value: &Value) {
     for (source, pointer) in [("response.headers", "/response/headers"), ("headers", "/headers")] {
         if let Some(headers) = value.pointer(pointer).and_then(Value::as_object) {
             for (name, header) in headers {
@@ -124,6 +128,8 @@ pub struct ProbeOptions<'a> {
     pub key_id: Option<&'a str>,
     pub account_id: Option<&'a str>,
     pub audio: bool,
+    /// 仅本机管理器明确点「复测并恢复」时置位。
+    pub recover_rate_limit: bool,
 }
 
 /// 测试池里的一家供应商：`model` 为空时用它的默认模型；`key_id` 给了就只用这个 Key。
@@ -210,16 +216,23 @@ pub async fn probe_with_options(
         result.error = format!("{} 秒内没有完成，已放弃这次测试", timeout.as_secs());
     }
     if result.ok {
-        result.cooldown_seconds = key_pool::expand_keys(&relay).first()
-            .and_then(|selected| key_pool::cooling_remaining(&selected.key, &model, Instant::now()))
-            .map(|remaining| remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0));
+        if let Some(selected) = key_pool::expand_keys(&relay).first() {
+            if !options.audio && result.completed && !result.reply.trim().is_empty()
+                && key_pool::probe_rate_limit(&selected.key, &model, started, options.recover_rate_limit)
+            {
+                result.rate_limit_recovered = options.recover_rate_limit;
+                result.can_recover_rate_limit = !options.recover_rate_limit;
+            }
+            result.cooldown_seconds = key_pool::cooling_remaining(&selected.key, &model, Instant::now())
+                .map(|remaining| remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0));
+        }
     }
     result.total_ms = elapsed_ms(started);
     Ok(result)
 }
 
 /// 测哪个模型：没指定时用默认模型（模型列表的第一个能聊天的）。
-fn pick_model(relay: &RelayProfile, model: &str) -> anyhow::Result<String> {
+pub(super) fn pick_model(relay: &RelayProfile, model: &str) -> anyhow::Result<String> {
     let model = model.trim();
     if !model.is_empty() {
         return Ok(model.to_string());
@@ -234,7 +247,7 @@ fn pick_model(relay: &RelayProfile, model: &str) -> anyhow::Result<String> {
 ///
 /// 指定了标识就只用那个 Key；没指定时和网关排第一的一样：当前选中的 Key
 /// （不看冷却、不推进轮询，测试本身就是为了看它现在能不能用）。
-fn select_key(relay: &mut RelayProfile, key_id: Option<&str>) -> anyhow::Result<String> {
+pub(super) fn select_key(relay: &mut RelayProfile, key_id: Option<&str>) -> anyhow::Result<String> {
     let keys = apply::provider_keys(relay);
     if let Some(id) = key_id.map(str::trim).filter(|id| !id.is_empty()) {
         if keys.is_empty() {
@@ -298,11 +311,13 @@ async fn run(
         key: KeyRef {
             relay_id: prepared.id.clone(),
             key_id: if relay.account_id.is_empty() { result.key_id.clone() } else { relay.account_id.clone() },
+            purpose: Default::default(),
             fingerprint: 0,
         },
         relay: prepared,
         upstream_model: model.to_string(),
         window: None,
+        max_output_tokens: None,
         limits: KeyLimits::default(),
     };
     let request = GatewayRequest {
@@ -373,6 +388,7 @@ async fn run(
             }
             result.ok = true;
             result.category.clear();
+            result.completed = read.completed;
             result.reply = read.reply;
             result.reply_truncated = read.reply_truncated;
         }
@@ -410,23 +426,40 @@ fn probe_body(model: &str) -> Value {
     })
 }
 
-/// 读完一条回复得到的全部东西：文字、首字时间、思考信号的痕迹。
+/// 读完一条回复得到的全部东西：文字、首字时间、思考信号的痕迹与用量。
 #[derive(Default)]
-struct ReplyRead {
-    reported_models: Vec<ReportedModel>,
-    completed: bool,
-    reply: String,
-    reply_truncated: bool,
-    first_token_ms: Option<u64>,
+pub(super) struct ReplyRead {
+    pub(super) reported_models: Vec<ReportedModel>,
+    pub(super) completed: bool,
+    pub(super) reply: String,
+    pub(super) reply_truncated: bool,
+    pub(super) first_token_ms: Option<u64>,
     /// 读流时出错（错误原文）；有值时这条请求算失败。
-    error: Option<String>,
-    saw_reasoning: bool,
-    reasoning_tokens: Option<u64>,
-    reasoning_chars: usize,
+    pub(super) error: Option<String>,
+    pub(super) saw_reasoning: bool,
+    pub(super) reasoning_tokens: Option<u64>,
+    pub(super) reasoning_chars: usize,
+    pub(super) input_tokens: Option<u64>,
+    pub(super) output_tokens: Option<u64>,
+}
+
+fn successful_stop(value: &Value) -> bool {
+    value.pointer("/choices/0/finish_reason").is_some_and(|r| r == "stop")
+        || value.pointer("/candidates/0/finishReason").is_some_and(|r| r == "STOP")
+        || value.get("stop_reason").is_some_and(|r| r == "end_turn")
 }
 
 /// 读完成功的回复：记首字时间、拼出回复文字；流里报错也算失败。
 async fn read_reply(response: &mut UpstreamProxyResponse, started: Instant) -> ReplyRead {
+    read_reply_with_limit(response, started, REPLY_LIMIT).await
+}
+
+/// 同 [`read_reply`]，允许调用方自定义回复字符截断上限（例如指纹测试需保留完整数字序列）。
+pub(super) async fn read_reply_with_limit(
+    response: &mut UpstreamProxyResponse,
+    started: Instant,
+    reply_limit: usize,
+) -> ReplyRead {
     let mut text = StreamText::default();
     let mut first: Option<u64> = None;
     let prefix = std::mem::take(&mut response.stream_prefix);
@@ -459,6 +492,8 @@ async fn read_reply(response: &mut UpstreamProxyResponse, started: Instant) -> R
                         saw_reasoning: text.saw_reasoning,
                         reasoning_tokens: text.reasoning_tokens,
                         reasoning_chars: text.reasoning_chars,
+                        input_tokens: text.input_tokens,
+                        output_tokens: text.output_tokens,
                         ..ReplyRead::default()
                     };
                 }
@@ -471,7 +506,8 @@ async fn read_reply(response: &mut UpstreamProxyResponse, started: Instant) -> R
         let raw = std::mem::take(&mut text.raw);
         if let Ok(value) = serde_json::from_slice::<Value>(&raw) {
             observe_payload(&mut text.reported_models, &value);
-            text.completed = value["status"] == "completed";
+            text.completed = value["status"] == "completed"
+                || successful_stop(&value);
         }
         match crate::launcher::non_stream_body_to_responses(response.wire_api, &raw, None) {
             Ok((value, _usage)) => {
@@ -485,11 +521,16 @@ async fn read_reply(response: &mut UpstreamProxyResponse, started: Instant) -> R
                     if response_has_reasoning(&value) {
                         text.saw_reasoning = true;
                     }
-                    if let Some(tokens) = value
-                        .pointer("/usage")
-                        .and_then(usage_reasoning_tokens)
-                    {
-                        text.reasoning_tokens = Some(tokens);
+                    if let Some(usage) = value.pointer("/usage") {
+                        if let Some(tokens) = usage_reasoning_tokens(usage) {
+                            text.reasoning_tokens = Some(tokens);
+                        }
+                        if let Some(tokens) = usage_input_tokens(usage) {
+                            text.input_tokens = Some(tokens);
+                        }
+                        if let Some(tokens) = usage_output_tokens(usage) {
+                            text.output_tokens = Some(tokens);
+                        }
                     }
                 }
             }
@@ -506,7 +547,7 @@ async fn read_reply(response: &mut UpstreamProxyResponse, started: Instant) -> R
             first = Some(elapsed_ms(started));
         }
     }
-    let (reply, truncated) = truncate(text.reply.trim(), REPLY_LIMIT);
+    let (reply, truncated) = truncate(text.reply.trim(), reply_limit);
     ReplyRead {
         reported_models: text.reported_models,
         completed: text.completed,
@@ -517,6 +558,8 @@ async fn read_reply(response: &mut UpstreamProxyResponse, started: Instant) -> R
         saw_reasoning: text.saw_reasoning,
         reasoning_tokens: text.reasoning_tokens,
         reasoning_chars: text.reasoning_chars,
+        input_tokens: text.input_tokens,
+        output_tokens: text.output_tokens,
     }
 }
 
@@ -652,11 +695,13 @@ pub async fn probe_reasoning_levels(
         key: KeyRef {
             relay_id: prepared.id.clone(),
             key_id: used_key,
+            purpose: Default::default(),
             fingerprint: 0,
         },
         relay: prepared,
         upstream_model: model.clone(),
         window: None,
+        max_output_tokens: None,
         limits: KeyLimits::default(),
     };
     for (index, level) in levels.iter().enumerate() {
@@ -890,6 +935,22 @@ fn reasoning_signal_verdict(levels: &[ReasoningLevelProbe]) -> String {
     }
 }
 
+/// 上游报的输入 token 数（Responses `input_tokens` / Chat `prompt_tokens`）。
+fn usage_input_tokens(usage: &Value) -> Option<u64> {
+    usage
+        .get("input_tokens")
+        .or_else(|| usage.get("prompt_tokens"))
+        .and_then(Value::as_u64)
+}
+
+/// 上游报的输出 token 数（Responses `output_tokens` / Chat `completion_tokens`）。
+fn usage_output_tokens(usage: &Value) -> Option<u64> {
+    usage
+        .get("output_tokens")
+        .or_else(|| usage.get("completion_tokens"))
+        .and_then(Value::as_u64)
+}
+
 /// 上游真的报了的思考 token 数：缺失返回 `None`，显式 0 返回 `Some(0)`。
 /// Chat 与 Responses 两套字段都认（Responses 用 `output_tokens_details`）。
 fn usage_reasoning_tokens(usage: &Value) -> Option<u64> {
@@ -921,18 +982,18 @@ fn fail(result: &mut ProbeResult, category: &str, error: &str) {
     result.error = truncate(error.trim(), ERROR_LIMIT).0;
 }
 
-fn elapsed_ms(started: Instant) -> u64 {
+pub(super) fn elapsed_ms(started: Instant) -> u64 {
     started.elapsed().as_millis() as u64
 }
 
-fn truncate(text: &str, limit: usize) -> (String, bool) {
+pub(super) fn truncate(text: &str, limit: usize) -> (String, bool) {
     let mut chars = text.chars();
     let head: String = chars.by_ref().take(limit).collect();
     let truncated = chars.next().is_some();
     (head, truncated)
 }
 
-fn protocol_label(relay: &RelayProfile) -> &'static str {
+pub(super) fn protocol_label(relay: &RelayProfile) -> &'static str {
     if crate::official_login::member_uses_official_login_transport(relay) {
         return "responses";
     }
@@ -944,7 +1005,7 @@ fn protocol_label(relay: &RelayProfile) -> &'static str {
     }
 }
 
-fn wire_label(wire: UpstreamWireApi) -> &'static str {
+pub(super) fn wire_label(wire: UpstreamWireApi) -> &'static str {
     match wire {
         UpstreamWireApi::ChatCompletions => "chat",
         UpstreamWireApi::AnthropicMessages => "anthropic",
@@ -976,7 +1037,7 @@ fn mentions_missing_model(text: &str) -> bool {
 }
 
 /// 上游报错（HTTP 非 2xx）怎么归类：按网关的失败分类，再细分出「模型不对」。
-fn failure_category(status: u16, class: Option<&FailureClass>, body: &[u8]) -> &'static str {
+pub(super) fn failure_category(status: u16, class: Option<&FailureClass>, body: &[u8]) -> &'static str {
     let text = String::from_utf8_lossy(&body[..body.len().min(16 * 1024)]);
     let class = class
         .cloned()
@@ -993,7 +1054,7 @@ fn failure_category(status: u16, class: Option<&FailureClass>, body: &[u8]) -> &
 }
 
 /// HTTP 200 但流里报错时的归类。
-fn stream_error_category(text: &str) -> &'static str {
+pub(super) fn stream_error_category(text: &str) -> &'static str {
     let lower = text.to_ascii_lowercase();
     if mentions_missing_model(text) {
         "not_found"
@@ -1016,7 +1077,7 @@ fn stream_error_category(text: &str) -> &'static str {
 }
 
 /// 没收到上游响应的错误：超时、连不上（含代理），其余归「其它」。
-fn transport_category(error: &anyhow::Error) -> &'static str {
+pub(super) fn transport_category(error: &anyhow::Error) -> &'static str {
     for cause in error.chain() {
         if cause.is::<super::quota::SubscriptionBlocked>() {
             return "subscription_policy";
@@ -1056,6 +1117,8 @@ struct StreamText {
     reasoning_chars: usize,
     /// 上游报的思考 token 数：只有协议里真有这个字段才是 `Some`（缺失 ≠ 显式 0）。
     reasoning_tokens: Option<u64>,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
 }
 
 impl StreamText {
@@ -1103,6 +1166,7 @@ impl StreamText {
 
     fn event(&mut self, value: &Value) {
         observe_payload(&mut self.reported_models, value);
+        self.completed |= successful_stop(value) || value["type"] == "message_stop";
         let kind = value
             .get("type")
             .and_then(Value::as_str)
@@ -1195,13 +1259,33 @@ impl StreamText {
             }
         }
         // 用量：Chat 在最后一块的 `usage`，Responses 在 `response.completed` 的
-        // `response.usage`，Gemini 原生在 `usageMetadata.thoughtsTokenCount`。
-        if let Some(tokens) = value
+        // `response.usage`，Anthropic 在 `message_start`/`message_delta`，Gemini 在 `usageMetadata`。
+        if let Some(usage) = value
             .get("usage")
             .or_else(|| value.pointer("/response/usage"))
-            .and_then(usage_reasoning_tokens)
+            .or_else(|| value.pointer("/message/usage"))
         {
-            self.reasoning_tokens = Some(tokens);
+            if let Some(tokens) = usage_reasoning_tokens(usage) {
+                self.reasoning_tokens = Some(tokens);
+            }
+            if let Some(tokens) = usage_input_tokens(usage) {
+                self.input_tokens = Some(tokens);
+            }
+            if let Some(tokens) = usage_output_tokens(usage) {
+                self.output_tokens = Some(tokens);
+            }
+        }
+        if let Some(tokens) = value
+            .pointer("/usageMetadata/promptTokenCount")
+            .and_then(Value::as_u64)
+        {
+            self.input_tokens = Some(tokens);
+        }
+        if let Some(tokens) = value
+            .pointer("/usageMetadata/candidatesTokenCount")
+            .and_then(Value::as_u64)
+        {
+            self.output_tokens = Some(tokens);
         }
         if let Some(tokens) = value
             .pointer("/usageMetadata/thoughtsTokenCount")

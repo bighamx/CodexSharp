@@ -594,6 +594,7 @@ test("供应商表单：多 Key 每行一个；本机服务预填 Key；编辑�
     localCompactionPromptAtEnd: false,
     multiAgent: "",
     compactionModel: "",
+    maxOutputTokens: 0,
     customHeaders: [],
   });
   // #228：「移除托管生图工具」从池条目读回、原样提交。
@@ -692,6 +693,7 @@ test("网关页接入导航，命令已注册", () => {
   }
   for (const command of [
     "load_gateway",
+    "start_configured_helper",
     "save_gateway_binding",
     "disable_gateway_binding",
     "rotate_gateway_token",
@@ -711,6 +713,7 @@ test("网关页接入导航，命令已注册", () => {
     "save_gateway_auto_group_settings",
     "reorder_gateway_group_members",
     "reorder_gateway_auto_group_members",
+    "sync_gateway_auto_groups_to_provider_order",
     "set_gateway_group_enabled",
     "set_gateway_auto_group_enabled",
     "delete_gateway_group",
@@ -1044,4 +1047,16 @@ test("接入页跨折叠分组查找 Agent，支持命令 ID 与显示名称", (
   }
   assert.equal(matchesGatewayAgent(dsh, "claude"), false);
   assert.equal(matchesGatewayAgent({ agent: "vscode-insiders", name: "VS Code Insiders Chat" }, "vs code"), true);
+});
+
+test("代理恢复入口不重写首个 Agent 的供应商或凭据（#3625）", () => {
+  for (const file of ["GatewayPage.tsx", "RelayScreen.tsx"]) {
+    const page = readFileSync(new URL("./" + file, import.meta.url), "utf8");
+    assert.match(page, /"start-helper", "start_configured_helper", \{\}/);
+    assert.doesNotMatch(page, /"start-helper", "save_gateway_binding"/);
+  }
+  const source = readFileSync(new URL("../src-tauri/src/gateway_commands.rs", import.meta.url), "utf8");
+  const handler = source.slice(source.indexOf("pub async fn start_configured_helper("),source.indexOf("fn load_gateway_blocking("));
+  assert.match(handler, /sync_resident_helper\(\)/);
+  assert.doesNotMatch(handler, /save_gateway_binding|reconnect|apply::|rotate_gateway_token/);
 });

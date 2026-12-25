@@ -182,6 +182,7 @@ export type BackendSettings = WhaleBalanceSettings & {
   /** 流式响应相邻数据块之间的空闲超时（秒，30~3600）。 */
   upstreamStreamIdleTimeoutSecs: number;
   codexAppCapacityAutoRetry: boolean;
+  codexAppQuotaAutoContinue: boolean;
   codexAppTurnRewind: boolean;
   codexAppStepwiseEnabled: boolean;
   codexAppAnswerOutlineEnabled: boolean;
@@ -196,8 +197,10 @@ export type BackendSettings = WhaleBalanceSettings & {
   codexAppStepwiseMaxInputChars: number;
   codexAppStepwiseMaxOutputTokens: number;
   codexAppStepwiseTimeoutMs: number;
+  codexAppDreamSkinInstalled?: boolean;
   codexAppDreamSkinEnabled: boolean;
   codexAppDreamSkinPaused: boolean;
+  codexAppDreamSkinBuiltinHidden?: boolean;
   codexAppDreamSkinTheme: string;
   codexAppDreamSkinThemeConfig: DreamSkinThemeConfig;
   codexAppDreamSkinImagePath: string;
@@ -208,6 +211,7 @@ export type BackendSettings = WhaleBalanceSettings & {
   weixinConnectAccountId: string;
   weixinConnectAllowFrom: string;
   weixinConnectAllowOutboundAttachments: boolean;
+  weixinConnectOutboundScope: "workspace" | "all";
   weixinConnectRouteTag: string;
   weixinConnectWorkDir: string;
   weixinConnectModel: string;
@@ -527,6 +531,14 @@ export type RequestLogEntry = {
   cost?: UsageCost | null;
   /** 本条请求是否在内存抓包缓存里有完整报文（用于检视与重放）。 */
   hasCapture?: boolean;
+  /** 转发给上游的请求体字节数（#3879）；旧日志没有该字段。 */
+  requestBodyBytes?: number;
+  /** 请求体里内联（base64）图片的数量。 */
+  inlineImageCount?: number;
+  /** 请求体里内联图片的总字节数。 */
+  inlineImageBytes?: number;
+  /** 是否因体积过大自动压缩后重试过。 */
+  payloadShrunk?: boolean;
 };
 
 export type SettingsResult = CommandResult<SettingsPayload>;

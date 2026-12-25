@@ -70,6 +70,7 @@ const demoSettings = {
   protocolProxyMapUnlistedModels: false,
   helperMaxRequestBodyMib: 128,
   codexAppCapacityAutoRetry: false,
+  codexAppQuotaAutoContinue: false,
   codexAppStepwiseEnabled: false,
   codexAppAnswerOutlineEnabled: false,
   codexAppStepwiseDirectSend: false,
@@ -278,7 +279,7 @@ const overview = ok({
     debugger: { status: "disconnected", address: null, message: "等待 Codex 连接" },
     protocol_conversion_enabled: true,
   },
-  current_version: "2.9.13",
+  current_version: "2.9.19",
   update_status: "up_to_date",
   settings_path: "演示模式",
   logs_path: "演示模式",
@@ -376,13 +377,13 @@ const gateway = ok({
     ] },
   ],
   autoGroups: [
-    { id: "auto:gpt-5.5", name: "gpt-5.5", mode: "usage", sticky: "cache", members: [{ model: "chatgpt-pro/gpt-5.5", weight: 1 }, { model: "sub2api-pool/gpt-5.5", weight: 1 }], hidden: false, customized: true },
-    { id: "auto:deepseek-v4-pro", name: "deepseek-v4-pro", mode: "inOrder", sticky: "cache", members: [{ model: "deepseek/deepseek-v4-pro", weight: 1 }, { model: "sub2api-pool/deepseek-v4-pro", weight: 1 }], hidden: false, customized: false },
-    { id: "auto:kimi-k2-turbo", name: "kimi-k2-turbo", mode: "inOrder", sticky: "cache", members: [{ model: "kimi/kimi-k2-turbo", weight: 1 }, { model: "newapi-pool/kimi-k2-turbo", weight: 1 }], hidden: false, customized: false },
+    { id: "auto:gpt-5.5", name: "gpt-5.5", mode: "usage", sticky: "cache", members: [{ model: "chatgpt-pro/gpt-5.5", weight: 1 }, { model: "sub2api-pool/gpt-5.5", weight: 1 }], hidden: false, customized: true, orderCustomized: false },
+    { id: "auto:deepseek-v4-pro", name: "deepseek-v4-pro", mode: "inOrder", sticky: "cache", members: [{ model: "sub2api-pool/deepseek-v4-pro", weight: 1 }, { model: "deepseek/deepseek-v4-pro", weight: 1 }], hidden: false, customized: true, orderCustomized: true },
+    { id: "auto:kimi-k2-turbo", name: "kimi-k2-turbo", mode: "inOrder", sticky: "cache", members: [{ model: "kimi/kimi-k2-turbo", weight: 1 }, { model: "newapi-pool/kimi-k2-turbo", weight: 1 }], hidden: false, customized: false, orderCustomized: false },
   ],
   agents: [
     { agent: "codex", name: "Codex", version: "26.1029", enabled: true, baseUrl: "http://127.0.0.1:63130/codex", defaultModel: "group/coding", models: ["group/coding", "deepseek-v4-pro", "kimi-k2-turbo"] },
-    { agent: "claude", name: "Claude Code", version: "2.9.13", enabled: true, baseUrl: "http://127.0.0.1:63130/claude", defaultModel: "deepseek-v4-pro", models: [] },
+    { agent: "claude", name: "Claude Code", version: "2.9.19", enabled: true, baseUrl: "http://127.0.0.1:63130/claude", defaultModel: "deepseek-v4-pro", models: [] },
     { agent: "grok", name: "Grok", enabled: false, baseUrl: "http://127.0.0.1:63130/grok", defaultModel: "", models: [] },
   ],
   health: { keys: [{ relayId: "zhipu", keyId: "k1", state: "cooling", remainingMs: 42000 }], providers: [] },
@@ -682,6 +683,13 @@ const demoComputerUseTargets = () => ({
   workBuddy: demoComputerUseTarget("workBuddy", "WorkBuddy AI", "~/.workbuddy/mcp.json", false),
   devin: demoComputerUseTarget("devin", "Devin", "~/.config/devin/mcp_config.json", false),
 });
+// 生效方式与两种方式共用的设置；缺它时 Desktop 增强页会一直停在占位条。
+const demoEnhanceState = {
+  delivery: "full",
+  bashTimeout: { enabled: false, defaultEnabled: false, defaultSeconds: 120, maxEnabled: false, maxSeconds: 600 },
+  claudeExtensions: true,
+};
+
 const demoClaudeEnhance = {
   supported: true,
   sourceApp: "/Applications/Claude.app",
@@ -733,6 +741,7 @@ const demoBuiltins = [
   ["turn-rewind", "轮次回退", true, "user:pomodoro_timer"],
   ["side-chat-save", "侧聊保存", true, null], ["history-turn-recovery", "历史轮次补全", true, null],
   ["capacity-auto-retry", "容量不足自动重试", true, null],
+  ["quota-auto-continue", "额度恢复后自动继续", false, null],
   ["model-picker-groups", "模型分组", true, null],
   ["dream-skin", "梦皮主题", true, null], ["plugin-market-unlock", "插件市场解锁", true, null],
   ["instance-identity", "多开身份提示", true, null], ["session-title-hook", "会话标题中间件", true, null],
@@ -790,11 +799,47 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
       return { ...gateway, health: { keys: [...gateway.health.keys], providers: [...gateway.health.providers] } } as T;
     }
     case "reorder_gateway_providers": {
-      // 拖动排序：演示数据跟着换顺序。
+      // 拖动排序：演示数据跟着换顺序；未自定义顺序的自动组同步按池顺序重排。
       const ids = (args.ids as string[] | undefined) ?? [];
       const rank = (id: string) => (ids.includes(id) ? ids.indexOf(id) : ids.length);
       gateway.pool.sort((a, b) => rank(a.id) - rank(b.id));
-      return { ...gateway, pool: [...gateway.pool] } as T;
+      const poolIndex = (memberModel: string) => {
+        const providerId = memberModel.split("/")[0] ?? "";
+        const idx = gateway.pool.findIndex((p) => p.id === providerId);
+        return idx < 0 ? gateway.pool.length : idx;
+      };
+      for (const group of gateway.autoGroups) {
+        if (!group.orderCustomized) {
+          group.members.sort((a, b) => poolIndex(a.model) - poolIndex(b.model));
+        }
+      }
+      return { ...gateway, pool: [...gateway.pool], autoGroups: gateway.autoGroups.map((g) => ({ ...g, members: [...g.members] })) } as T;
+    }
+    case "reorder_gateway_auto_group_members": {
+      const model = String(args.model ?? "").toLowerCase();
+      const models = (args.models as string[] | undefined) ?? [];
+      const group = gateway.autoGroups.find((item) => item.name.toLowerCase() === model);
+      if (group) {
+        const rank = (name: string) => (models.includes(name) ? models.indexOf(name) : models.length);
+        group.members.sort((a, b) => rank(a.model) - rank(b.model));
+        group.customized = true;
+        group.orderCustomized = true;
+      }
+      return { ...gateway, autoGroups: gateway.autoGroups.map((g) => ({ ...g, members: [...g.members] })) } as T;
+    }
+    case "sync_gateway_auto_groups_to_provider_order": {
+      const poolIndex = (memberModel: string) => {
+        const providerId = memberModel.split("/")[0] ?? "";
+        const idx = gateway.pool.findIndex((p) => p.id === providerId);
+        return idx < 0 ? gateway.pool.length : idx;
+      };
+      for (const group of gateway.autoGroups) {
+        group.members.sort((a, b) => poolIndex(a.model) - poolIndex(b.model));
+        group.orderCustomized = false;
+        const hasOtherCustom = group.mode !== "inOrder" || group.sticky !== "cache" || group.hidden || group.members.some((m) => m.weight > 1);
+        group.customized = hasOtherCustom;
+      }
+      return { ...gateway, message: "自动组顺序已按共享供应商同步。", autoGroups: gateway.autoGroups.map((g) => ({ ...g, members: [...g.members] })) } as T;
     }
     case "load_gateway_quota_history": return quotaHistory(String(args.id ?? "")) as T;
     case "load_gateway_quota_value": return {
@@ -804,15 +849,16 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
         { windowMinutes: 10080, usedPercent: 42, deltaPercent: 18, observedCostUsd: 21.6, equivalentFullUsd: 120, remainingUsd: 69.6, requestCount: 34, unpricedRequests: 0, confidence: "high", basis: "interval", fromMs: Date.now() - 172_800_000, toMs: Date.now(), note: "基于本机同区间实测百分比增量与 API 基准价推算" },
       ],
     } as T;
+    case "ssh_provider_session": return { targets: [], active: null, message: "" } as T;
     case "get_native_auth_state": return ok({ ...nativeAuthState }) as T;
     case "set_codex_login_identity": {
-      // 照参数切换登录身份：选「虚拟账号」点「应用」后停在虚拟账号上（宣传片里会演示这一步）。
+      // 照参数切换登录身份：打开「解锁更多入口」后保持打开（宣传片里会演示这一步）。
       const kind = String(args.kind ?? "none");
       Object.assign(nativeAuthState, {
         localLogin: kind === "local",
         selection: kind === "account" ? { mode: "account", accountRef: String(args.accountRef ?? "") } : { mode: kind },
         actualAccountRef: kind === "account" ? String(args.accountRef ?? "") : null,
-        actualLabel: kind === "local" ? L("虚拟账号", "Virtual account") : kind === "account" ? "demo@example.com" : "",
+        actualLabel: kind === "local" ? L("纯 API（已解锁更多入口）", "Pure API (extra entries unlocked)") : kind === "account" ? "demo@example.com" : "",
       });
       return ok({ ...nativeAuthState }) as T;
     }
@@ -843,6 +889,7 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
     case "list_installed_skills": return demoSkills as T;
     case "refresh_skill_catalog": return { ...demoSkills, catalog: demoSkills.skills.filter(skill => !skill.installed) } as T;
     case "refresh_plugin_market": return demoPluginMarket as T;
+    case "list_native_installed_plugins": return [] as T;
     case "list_management_agents": return [
       { id: "codex", name: "Codex", installed: true, skills: "~/.codex/skills", mcp: "~/.codex/config.toml" },
       { id: "claude", name: "Claude Code", installed: true, skills: "~/.claude/skills", mcp: "~/.claude.json" },
@@ -853,6 +900,14 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
     case "save_agent_mcp": return ok({ config: demoAgentMcp[String(args.agent)] }) as T;
     case "load_gateway_usage": return gatewayUsage as T;
     // Agent 概览仪表板的演示数据
+    case "get_session_retention_status": return ok({
+      running: false, protectedCount: 1, deferredReason: null, stateError: null,
+      lastSweep: { status: "completed", finishedAtMs: Date.now() - 3_600_000, deleted: 2, skipped: {}, failed: 0 },
+      records: [
+        { operationId: "demo-op-1", threadId: "0199a1b2-demo-7c31-9d40-5e6f7a8b9c0d", status: "deleted" },
+        { operationId: "demo-op-2", threadId: "0199a1b2-demo-7c31-9d40-0d9c8b7a6f5e", status: "restored" },
+      ],
+    }) as T;
     case "list_agent_sessions": return ok({ sessions: args.agent === "claude" ? [
       { agent: "claude", id: "s1", title: L("重新设计当前程序的 UI", "Redesign the app UI"), cwd: "/Users/demo/Projects/codex-plus", updatedAtMs: Date.now() - 60_000 },
       { agent: "claude", id: "s2", title: L("审查 GitHub 全部 issue 和 PR", "Review all GitHub issues and PRs"), cwd: "/Users/demo/Projects/codex-plus", updatedAtMs: Date.now() - 20_000 },
@@ -862,16 +917,16 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
     ] : [] }) as T;
     case "load_request_logs": return ok({ entries: demoRequestLogs() }) as T;
     // 「版本与更新」演示：有新版本，后台下载 1 秒后完成（只下载不安装）。
-    case "check_update": if (!new URLSearchParams(window.location.search).has("showUpdate")) return ok({ currentVersion: "2.9.13", latestVersion: "2.9.13", releaseSummary: "", assetName: null, assetUrl: null, updateAvailable: false, progress: 0 }) as T;
-      return ok({ currentVersion: "2.9.13", latestVersion: "2.9.13", releaseSummary: "### 新增\n- 界面整体重做", assetName: "Codex++-2.3.0.dmg", assetUrl: "https://example.test/Codex++-2.3.0.dmg", updateAvailable: true, downloaded: false, progress: 0 }) as T;
-    case "download_update": await new Promise((resolve) => setTimeout(resolve, 1000)); return ok({ downloaded: true, latestVersion: "2.9.13" }) as T;
+    case "check_update": if (!new URLSearchParams(window.location.search).has("showUpdate")) return ok({ currentVersion: "2.9.19", latestVersion: "2.9.19", releaseSummary: "", assetName: null, assetUrl: null, updateAvailable: false, progress: 0 }) as T;
+      return ok({ currentVersion: "2.9.19", latestVersion: "2.9.19", releaseSummary: "### 新增\n- 界面整体重做", assetName: "Codex++-2.3.0.dmg", assetUrl: "https://example.test/Codex++-2.3.0.dmg", updateAvailable: true, downloaded: false, progress: 0 }) as T;
+    case "download_update": await new Promise((resolve) => setTimeout(resolve, 1000)); return ok({ downloaded: true, latestVersion: "2.9.19" }) as T;
     // 「日志与诊断」演示：几条诊断日志（含出错和重试）和一份诊断报告。
     case "read_latest_logs": {
       const now = Date.now();
       const line = (offset: number, event: string, detail: unknown) => JSON.stringify({ timestamp_ms: now - offset, pid: 17040, event, detail });
       const text = [
         'ount":0,"models":[]}',
-        line(3_600_000, "manager.start", { version: "2.9.13", platform: "macos" }),
+        line(3_600_000, "manager.start", { version: "2.9.19", platform: "macos" }),
         line(1_800_000, "gateway.helper_started", { port: 63130, agents: 2 }),
         line(900_000, "manager.save_settings", { activeRelayId: "codex-plus-gateway", relayProfiles: [{ id: "default", modelCount: 2 }, { id: "sub2api-demo", modelCount: 3 }] }),
         line(600_000, "gateway.retry", { provider: "zhipu", status: 429, attempt: 2 }),
@@ -880,7 +935,7 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
       ].join("\n");
       return ok({ path: "~/Library/Application Support/Codex++/codex-plus.log", text, lines: 7, truncated: true, fileSize: 2_400_000 }) as T;
     }
-    case "copy_diagnostics": return ok({ report: JSON.stringify({ generatedAtMs: Date.now(), version: "2.9.13", overview: { codex_app: { status: "found", path: "/Applications/ChatGPT.app" }, codex_version: "26.1027.61615", silent_shortcut: { status: "missing", path: "/Applications/Codex++.app" }, management_shortcut: { status: "missing", path: "/Applications/Codex++.app" }, latest_launch: { status: "stopped", phase: "user_stopped" } } }, null, 2) }) as T;
+    case "copy_diagnostics": return ok({ report: JSON.stringify({ generatedAtMs: Date.now(), version: "2.9.19", overview: { codex_app: { status: "found", path: "/Applications/ChatGPT.app" }, codex_version: "26.1027.61615", silent_shortcut: { status: "missing", path: "/Applications/Codex++.app" }, management_shortcut: { status: "missing", path: "/Applications/Codex++.app" }, latest_launch: { status: "stopped", phase: "user_stopped" } } }, null, 2) }) as T;
     case "load_request_flow": return ok({ entries: demoRequestFlow(Number(args.limit) || 30) }) as T;
     case "startup_options": return ok({ showUpdate: false }) as T;
     case "consume_pending_manager_navigation": return null as T;
@@ -896,12 +951,16 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
       return ok({ models: ["deepseek-v4-pro", "deepseek-v4-flash", "deepseek-v4.1-flash", "deepseek-reasoner", "deepseek-chat"] }) as T;
     case "load_settings":
     case "save_settings":
+    case "set_active_tool":
     case "reset_settings":
     case "set_settings_path":
     case "reset_settings_path":
     case "refresh_user_script_inventory":
       if (command === "save_settings" && args.settings) {
         Object.assign(demoSettings, args.settings);
+        tools.activeTool = demoSettings.activeTool;
+      } else if (command === "set_active_tool" && typeof args.toolId === "string" && args.toolId.trim()) {
+        demoSettings.activeTool = args.toolId.trim() as typeof demoSettings.activeTool;
         tools.activeTool = demoSettings.activeTool;
       }
       return settingsResult() as T;
@@ -938,7 +997,7 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
     case "load_pending_dream_skin_community": return ok({ versionId: "" }) as T;
     case "load_watcher_state": return ok({ enabled: false, running: false, status: "disabled", message: "演示模式" }) as T;
     case "load_auto_takeover_state": return ok({ running: false, enabled: false, message: "演示模式" }) as T;
-    case "update_check": return ok({ currentVersion: "2.9.13", latestVersion: "2.9.13", updateAvailable: false }) as T;
+    case "update_check": return ok({ currentVersion: "2.9.19", latestVersion: "2.9.19", updateAvailable: false }) as T;
     case "refresh_script_market": return ok({ market: { status: "ok", message: "演示模式", updatedAt: "2026-10-26T12:51:00Z", scripts: [
       { id: "relay-balance", name: "Codex Relay Balance", description: "通用中转站余额与模型用量监控，支持自动读取或手动填写接口、日期范围、Token 明细和实际扣费倍率。", version: "0.3.7", author: "Codex # Community", tags: ["codex", "relay", "balance", "usage", "quota"], homepage: "https://github.com/demo/relay-balance", script_url: "", installed: false, installedVersion: "", updateAvailable: false },
       { id: "model-matrix", name: "Codex Model Matrix", description: "紧凑且适配主题的 Codex 模型选择器，配备可拖动吸附的推理强度滑块。", version: "1.0.0", author: "lx", tags: ["codex", "models", "reasoning"], homepage: "https://github.com/demo/model-matrix", script_url: "", installed: true, installedVersion: "1.0.0", updateAvailable: false },
@@ -974,9 +1033,12 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
     // Computer Use 演示数据：找到了 ChatGPT.app，Claude Code 与 DeepSeek Harness 已接入（Claude Desktop 用增强版自带的那份）。
     case "computer_use_status": return ok({ runtimeFound: true, appPath: "/Applications/ChatGPT.app", packageVersion: "1.2026.300", targets: demoComputerUseTargets() }) as T;
     case "computer_use_browser_extension_status": return { installed: true, storeUrl: "" } as T;
-    case "computer_use_approval_get": return ok({ mode: "auto", cuMode: "js", pip: true, approvals: [], lastClient: { name: "claude-code", version: "2.9.13", at: Date.now() - 120_000 } }) as T;
+    case "computer_use_approval_get": return ok({ mode: "auto", cuMode: "js", pip: true, approvals: [], lastClient: { name: "claude-code", version: "2.9.19", at: Date.now() - 120_000 } }) as T;
     // Claude 增强演示数据：增强版已制作，开了界面汉化与 Computer Use。
     case "claude_localization_status": return ok(demoClaudeEnhance) as T;
+    case "claude_enhance_status": return ok(demoEnhanceState) as T;
+    case "claude_enhance_set_delivery": demoEnhanceState.delivery = (args as { mode?: string }).mode ?? "full"; return ok(demoEnhanceState) as T;
+    case "claude_enhance_set_bash_timeout": Object.assign(demoEnhanceState.bashTimeout, (args as { timeout?: object }).timeout ?? {}); return ok(demoEnhanceState) as T;
     case "claude_local_status":
     case "claude_local_action": return ok(demoClaudeLocal) as T;
     case "claude_local_configure": {

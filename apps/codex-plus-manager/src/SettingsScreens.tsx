@@ -1,7 +1,7 @@
 // 设置页：整体设置、关于与更新、Codex 设置与安装维护、网关共用服务设置。
 import { appConfirm } from "./app-dialog";
 import { invoke } from "@tauri-apps/api/core";
-import { Copy, Download, Info, Github, ExternalLink, Play, MessageCircle, RefreshCw, Search, Upload, X } from "lucide-react";
+import { AlertTriangle, Copy, Download, Info, Github, ExternalLink, Play, MessageCircle, RefreshCw, Search, Upload, X } from "lucide-react";
 import { useEffect, useMemo, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { Label } from "@/components/ui/label";
 import { webSearchSettingsIssue, type WebSearchSettings } from "./web-search-settings";
@@ -17,7 +17,7 @@ import { diagnosticFacts, filterLogEntries, formatLogTime, parseLogText } from "
 import { TopbarActions } from "./TopbarActions";
 import { ReleaseNotes } from "./ReleaseNotes";
 import { Menu, MenuItem } from "./ManagementPages";
-import { t, tf } from "@/i18n";
+import { getLanguage, t, tf } from "@/i18n";
 import type { ThemePreference } from "./theme-mode";
 import { CxBadge, CxCard, CxEmpty, CxFilters, CxRow, CxSection, CxStatusIcon } from "./cx-layout";
 import type {
@@ -145,9 +145,9 @@ export function SharedServiceSettings({
         </CxRow>
       ))}
       <CxRow
-        detail={t("长上下文会话超过上限会报 413；调大会增加本地服务的内存占用。")}
+        detail={t("仅限制 Codex # 本地代理；上游中转返回的 413 与此无关。调大会增加本地服务的内存占用。")}
         title={t("请求体上限")}
-        tooltip={t("默认 128 MiB，可填 32~512。长上下文会话（1M 窗口 + 截图历史）的请求体会超过旧的 32 MiB 硬上限并触发 413；调大后本地代理处理单次请求的内存占用也会增加。保存后立即对本地代理生效；环境变量 CODEX_PLUS_MAX_HTTP_BODY_BYTES（字节）优先于本设置。")}
+        tooltip={t("默认 128 MiB，可填 32~512。长上下文会话（1M 窗口 + 截图历史）的请求体会超过旧的 32 MiB 硬上限并触发 413；调大后本地代理处理单次请求的内存占用也会增加。保存后立即对本地代理生效；环境变量 CODEX_PLUS_MAX_HTTP_BODY_BYTES（字节）优先于本设置。此项只控制 Codex # 本地代理，不影响上游中转自身的体积限制；若请求日志里是上游中转返回的 413，请在该供应商的「高级兼容选项」中开启「大图压缩」或「上游 Zstd 请求体压缩」，或在 Codex 中执行 /compact。")}
       >
         <ClampedUnitNumberInput
           ariaLabel={t("请求体上限")}
@@ -281,6 +281,7 @@ export function RequestRetrySettings({
     setRetryStatusInput("");
   };
   const retry = form.protocolProxyAutoRetry;
+  const nonTransientRetryCodes = nonTransientRetryStatusCodes(form.protocolProxyAutoRetryStatusCodes);
   const retryModeLabel = form.protocolProxyAutoRetryMode === "buffered" ? t("整段缓冲") : form.protocolProxyAutoRetryMode === "streaming-legacy" ? t("流式（旧行为）") : t("流式（推荐）");
   return (
     <CxSection title={<span title={t("本地服务和旧版本地协议代理共用这些设置")}>{t("失败自动重试（请求避震）")}</span>}>
@@ -429,6 +430,17 @@ export function RequestRetrySettings({
                   </button>
                 ) : null}
               </div>
+              {nonTransientRetryCodes.length > 0 ? (
+                <div className="hint-line enhance-service-note" data-retry-caution="non-transient-4xx" role="note">
+                  <AlertTriangle aria-hidden="true" size={14} />
+                  <span>
+                    {tf(
+                      "已包含 {0}：400/403/404/422 通常属于请求参数、权限或路由错误，重试一般无法恢复，反而会消耗重试预算并导致客户端（如 Codex 自动审批）超时。",
+                      [nonTransientRetryCodes.join(", ")],
+                    )}
+                  </span>
+                </div>
+              ) : null}
             </div>
           </details>
         ) : null}
@@ -1170,7 +1182,8 @@ function LogsPanel({ logs, actions }: { logs: LogsResult | null; actions: Action
 function DiagnosticsPanel({ diagnostics, actions }: { diagnostics: DiagnosticsResult | null; actions: Actions }) {
   // 先列关键信息，完整报告（反馈问题时复制给开发者）收在下面。
   const report = diagnostics?.report ?? "";
-  const facts = useMemo(() => diagnosticFacts(report), [report]);
+  const language = getLanguage();
+  const facts = useMemo(() => diagnosticFacts(report, t), [report, language]);
   return (
     <CxSection
       aside={
@@ -1189,9 +1202,9 @@ function DiagnosticsPanel({ diagnostics, actions }: { diagnostics: DiagnosticsRe
     >
       <CxCard className="cx-set-mono-card cx-diagnostic-card">
         {facts.map((fact) => (
-          <CxRow key={fact.label} title={t(fact.label)}>
+          <CxRow key={fact.label} title={fact.label}>
             <span className="cx-diagnostic-value" data-tone={fact.tone} title={fact.value}>
-              {[fact.status ? t(fact.status) : "", fact.value ?? ""].filter(Boolean).join(" · ")}
+              {[fact.status, fact.value].filter(Boolean).join(" · ")}
             </span>
           </CxRow>
         ))}
@@ -1231,6 +1244,14 @@ function formatBytes(bytes: number) {
 
 /** 「填入常用」：限流与常见的服务端/网关瞬时错误。 */
 const COMMON_RETRY_STATUS_CODES = [429, 500, 502, 503, 504];
+
+/** 非瞬时 4xx 状态码：重试通常无法恢复，容易消耗预算并导致客户端超时（#3952）。 */
+export const NON_TRANSIENT_RETRY_STATUS_CODES = [400, 403, 404, 422] as const;
+
+export function nonTransientRetryStatusCodes(codes: readonly number[]): number[] {
+  const caution = new Set<number>(NON_TRANSIENT_RETRY_STATUS_CODES);
+  return [...new Set(codes.filter((code) => caution.has(code)))].sort((a, b) => a - b);
+}
 
 function codexExtraArgsToInput(args: string[] | undefined) {
   return (args ?? []).join("\n");
@@ -1350,7 +1371,7 @@ export function WebSearchSettingsPanel({ form, onFormChange, focusRequested, onF
           </details>
           {issue ? <p className="field-hint" role="alert">{issue}</p> : null}
           <div className="hint-line enhance-service-note">
-            <CxStatusIcon tone="off"><Info /></CxStatusIcon>
+            <Info aria-hidden="true" size={14} />
             <span>{t("仅 Chat Completions 供应商会使用此能力；Responses 原生搜索仍由上游执行。查询词会发送到所选搜索服务。")}</span>
           </div>
         </div>

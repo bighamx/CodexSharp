@@ -14,6 +14,7 @@ import {
   matchesGatewayAgent,
   agentPoolProviders,
   GROUP_MODEL_PREFIX,
+  groupDisplayName,
   bindingFromDraft,
   disabledGroup,
   strictTargetAvailable,
@@ -44,6 +45,7 @@ import {
   type GatewayResult,
   type OwnModels,
   shortProviderName,
+  isVsCodeChat,
   payloadForAgent,
 } from "./gateway-model";
 import { AppSelect } from "./AppSelect";
@@ -300,6 +302,7 @@ function AgentRow({
   notify: Notify;
 }) {
   // 路由组按 Agent 各自一份（#2972）：这一行的模型列表、默认模型只看这个 Agent 的路由组。
+  const allAgents = payload;
   payload = payloadForAgent(payload, agent.agent);
   const binding = payload?.gateway.bindings[agent.agent as GatewayAgentId];
   const [draft, setDraft] = useState<BindingDraft>(() => draftFromBinding(binding));
@@ -541,7 +544,7 @@ function AgentRow({
         </div>
       </div>
       {expanded && connected ? (
-        <AgentDetail agent={agent} busy={busy} draft={draft} onDisconnect={() => void disconnect()} onManage={onManage} onSave={(next) => void save(next)} payload={payload} run={run} />
+        <AgentDetail agent={agent} allAgents={allAgents} notify={notify} busy={busy} draft={draft} onDisconnect={() => void disconnect()} onManage={onManage} onSave={(next) => void save(next)} payload={payload} run={run} />
       ) : null}
       {disconnectTarget ? (
         <AgentDisconnectDialog
@@ -576,12 +579,70 @@ function ResetModelSelections({ agent, busy, run }: { agent: GatewayAgentView; b
   );
 }
 
+/** 内置 Claude 只用当前 VS Code 绑定。本次选择只传给新窗口，不能写回独立客户端。 */
+function VsCodeClaudeLauncher({ agent, payload, busy, notify }: {
+  agent: GatewayAgentView;
+  payload: GatewayPayload | null;
+  busy: boolean;
+  notify: Notify;
+}) {
+  const [choice, setChoice] = useState("");
+  const [pending, setPending] = useState(false);
+  const models = agent.models ?? [];
+  const model = models.includes(choice) ? choice : models.includes(agent.defaultModel) ? agent.defaultModel : models[0];
+  // 仅替换组的展示名，点号、日期及供应商限定的模型 ID 与发现列表一致。
+  const label = (value: string) => groupDisplayName(payload, value) ?? value;
+  const title = t("内置 Claude 框架");
+  const open = async () => {
+    if (!model || busy || pending || !agent.enabled || !isVsCodeChat(agent.agent)) return;
+    setPending(true);
+    try {
+      if (!await appConfirm(
+        tf("用 {0} 打开独立的 VS Code 窗口。该窗口及其终端和扩展可使用本机网关令牌，请只打开受信任的项目。更换模型或令牌前请先完全退出此前的专用窗口。", [label(model)]),
+        { title, confirmText: t("打开独立窗口") },
+      )) return;
+      const result = await invoke<string>("launch_vscode_claude", { agent: agent.agent, model });
+      if (result === "requested") {
+        await notify(title, t("已请求打开独立窗口。请在本机 Agents 窗口选择 Claude 的 Anthropic 模型。首次使用可能需要按提示下载 SDK。"), "info");
+        return;
+      }
+      const message = result === "missingEditor" ? t("在标准安装位置找不到对应版本的 VS Code。")
+        : result === "notConnected" ? t("请先接入此版本的 VS Code 并启动本地网关。")
+        : result === "staleModel" ? t("模型列表已变化，请刷新后重新选择。")
+        : t("无法打开 VS Code 独立窗口。请检查安装位置和目录权限。");
+      await notify(title, message, "warning");
+    } catch {
+      await notify(title, t("无法打开 VS Code 独立窗口。请检查安装位置和目录权限。"), "failed");
+    } finally {
+      setPending(false);
+    }
+  };
+  if (!agent.enabled || !isVsCodeChat(agent.agent)) return null;
+  return (
+    <SetLine title={title} hint={t("需要支持原生 Claude SDK 的本机 VS Code。使用当前网关，独立保存窗口、扩展和 Claude 配置。")}>
+      {model ? <AppSelect
+        disabled={busy || pending}
+        label={title}
+        menuWidth={280}
+        onChange={setChoice}
+        options={models.map((value) => ({ value, label: label(value) }))}
+        value={model}
+      /> : null}
+      <button className="gw-secondary-button gw-set-line-button" disabled={!model || busy || pending} onClick={() => void open()} type="button">
+        {t("打开独立窗口")}
+      </button>
+    </SetLine>
+  );
+}
+
 /**
  * 展开的详情（行下展开，不跳页）：接入状态、用哪些供应商、Claude 档位，常用的就这几行；
  * 起名 / 审批 / 生图模型、未知模型名、默认窗口这些默认值大多数人不用改，收进「高级」。底部是改动的文件、查看差异、断开并还原。
  */
 function AgentDetail({
   agent,
+  allAgents,
+  notify,
   payload,
   draft,
   busy,
@@ -592,6 +653,8 @@ function AgentDetail({
 }: {
   agent: GatewayAgentView;
   payload: GatewayPayload | null;
+  allAgents: GatewayPayload | null;
+  notify: Notify;
   draft: BindingDraft;
   busy: string | null;
   run: Run;
@@ -669,6 +732,16 @@ function AgentDetail({
           ) : null}
         </SetLine>
       ) : null}
+      {isVsCodeChat(agent.agent) ? <>
+        <VsCodeClaudeLauncher key={agent.agent} agent={agent} payload={payload} busy={busy !== null} notify={notify} />
+        {/* 各自以完整数据筛选路由组。VS Code 的模型、令牌和绑定都不能套给其他 Agent。 */}
+        <SetLine title={t("Claude Code 扩展")} hint={t("内置 Claude 框架不读取此分组。请打开独立扩展面板，选模型会同时修改本机 Claude Code 配置。")}>
+          <AgentModelPicker agentId="claude" payload={allAgents} busy={busy} run={run} notify={notify} />
+        </SetLine>
+        <SetLine title={t("Codex 扩展")} hint={t("选模型会同时修改本机 Codex 配置。要在 Chat 使用扩展，请先打开上方的框架设置。")}>
+          <AgentModelPicker agentId="codex" payload={allAgents} busy={busy} run={run} notify={notify} />
+        </SetLine>
+      </> : null}
       {/* 供应商不再一家一个长标签铺三行：一排头像 + 「几家 · 几个模型」，名字在悬停提示里，点「挑选」改。 */}
       <SetLine hint={providerHint} title={t("用哪些供应商")} tooltip={usedNames.join("、")}>
         {used.length ? (

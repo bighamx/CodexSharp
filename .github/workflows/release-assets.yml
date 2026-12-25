@@ -35,9 +35,7 @@ env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 permissions:
-  contents: write
-  # 发布后触发官网重新部署（gh workflow run pages.yml）。
-  actions: write
+  contents: read
 
 # 同一个 tag 的两轮不要并发上传附件。
 concurrency:
@@ -47,6 +45,8 @@ concurrency:
 jobs:
   prepare:
     name: Prepare draft Release
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     outputs:
       is_draft: ${{ steps.release.outputs.is_draft }}
@@ -54,6 +54,15 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
     steps:
+      - name: Validate release tag format
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Invalid RELEASE_TAG format: $RELEASE_TAG"
+            exit 1
+          fi
+
       - name: Checkout release tag
         uses: actions/checkout@v4
         with:
@@ -102,6 +111,8 @@ jobs:
     name: Windows installer (${{ matrix.windows_arch }})
     needs: prepare
     if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'windows'
+    permissions:
+      contents: write
     runs-on: ${{ matrix.runner }}
     # arm64 不参与发布门槛（同 Linux .deb）：失败只少 arm64 附件，x64 / macOS 照常发布，事后补跑。
     continue-on-error: ${{ matrix.optional }}
@@ -306,6 +317,8 @@ jobs:
     # 用户不必再自己判断架构，Release 也只多一个而不是两个产物。
     name: macOS DMG (universal)
     # macos-14 镜像 2026-11-02 退役，期间还有计划性停机（任务分配 runner 前就被取消）。
+    permissions:
+      contents: write
     runs-on: macos-15
     env:
       # 与 Info.plist 的 LSMinimumSystemVersion 一致，不随 runner 的 SDK 抬高 C 依赖的最低系统版本。
@@ -466,6 +479,8 @@ jobs:
             runner: ubuntu-24.04
           - deb_arch: arm64
             runner: ubuntu-24.04-arm
+    permissions:
+      contents: write
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout release tag
@@ -610,6 +625,8 @@ jobs:
     timeout-minutes: 45
     # makepkg 明确拒绝以 root 运行，步骤因此在官方 Arch 容器里建普通用户；
     # 依赖安装、构建、打包、校验仍走本地同一个 build-pacman.sh，和本地流程完全一致。
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     container:
       image: archlinux:latest
@@ -670,7 +687,7 @@ jobs:
           set -euo pipefail
           version="${RELEASE_VERSION#[vV]}"
           # 与本地相同的一条命令：装依赖 → 构建前端 → cargo build → makepkg → 校验。
-          sudo -u builder -H bash -c "cd \"$GITHUB_WORKSPACE\" && bash scripts/installer/linux/build-pacman.sh \"$version\""
+          sudo -u builder -H bash -c 'cd "$1" && bash scripts/installer/linux/build-pacman.sh "$2"' _ "$GITHUB_WORKSPACE" "$version"
 
       - name: Stage pacman package
         shell: bash
@@ -711,6 +728,8 @@ jobs:
     if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'linux'
     name: Linux RPM (Fedora, x86_64)
     timeout-minutes: 45
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     container:
       image: fedora:41
@@ -794,6 +813,10 @@ jobs:
     # 单平台补跑时另一个 job 会跳过；成功或跳过才允许更新元数据。
     # macos-build 也要单独判：它失败时 macos-dmg 只会显示 skipped，光看 macos-dmg 会被当成「没跑这个平台」放行。
     if: always() && needs.prepare.result == 'success' && (needs.windows-installer.result == 'success' || needs.windows-installer.result == 'skipped') && (needs.macos-build.result == 'success' || needs.macos-build.result == 'skipped') && (needs.macos-dmg.result == 'success' || needs.macos-dmg.result == 'skipped')
+    permissions:
+      contents: write
+      # 发布后触发官网重新部署（gh workflow run pages.yml）。
+      actions: write
     runs-on: ubuntu-latest
     needs:
       - prepare

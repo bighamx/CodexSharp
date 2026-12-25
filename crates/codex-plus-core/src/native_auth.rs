@@ -326,7 +326,7 @@ pub(crate) fn project_native_auth_with_local_login(
     let settings = SettingsStore::default().load()?;
     let preserve_local_login = allow_local_login
         && settings.chatgpt_compat_enabled
-        && crate::chatgpt_compat_apply::enabled();
+        && crate::chatgpt_compat_apply::written();
     if settings.native_auth_selection.is_none() && !preserve_local_login {
         return Ok(proposed.to_string());
     }
@@ -377,12 +377,12 @@ fn project_native_auth_config_with(
     config_contents: &str,
     selection: Option<&NativeAuthSelection>,
     wsl_codex: bool,
-    chatgpt_compat_enabled: bool,
+    local_login_owns_files: bool,
 ) -> anyhow::Result<String> {
     let Some(selection) = selection else {
         return Ok(config_contents.to_string());
     };
-    if chatgpt_compat_enabled || config_contents.trim().is_empty() {
+    if local_login_owns_files || config_contents.trim().is_empty() {
         return Ok(config_contents.to_string());
     }
     let Ok(mut doc) = config_contents.parse::<toml_edit::DocumentMut>() else {
@@ -447,7 +447,7 @@ pub fn project_native_auth_config(home: &Path, config_contents: &str) -> anyhow:
         config_contents,
         settings.native_auth_selection.as_ref(),
         crate::wsl_network::codex_runs_in_wsl(home),
-        settings.chatgpt_compat_enabled,
+        crate::chatgpt_compat_apply::owns_files(&settings),
     )
 }
 
@@ -628,8 +628,94 @@ pub(crate) fn merge_selected_auth(live: &str, selected: Option<&str>) -> anyhow:
     ))
 }
 
-/// Save the choice before publishing auth, with the settings store's conditional rollback.
+/// #3852：只对用户已明确选中的聚合账号提供修复，不尝试把其他来源的 Key 切换成 OAuth。
+pub fn can_repair_chatgpt_metadata(
+    settings: &BackendSettings, live: &str, actual_ref: Option<&str>,
+) -> bool {
+    !settings.chatgpt_compat_enabled
+        && settings.active_relay_id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
+        && actual_ref.is_some()
+        && selection_account_ref(settings) == actual_ref
+        && serde_json::from_str::<Value>(live)
+            .is_ok_and(|auth| crate::official_login::chatgpt_auth_metadata_needs_repair(&auth))
+}
+
+/// 仅修复当前磁盘上的标记，不能把保存的旧 token 覆盖到桌面端刚刷新的 token 上。
+pub fn repair_selected_chatgpt_metadata(expected_ref: &str) -> anyhow::Result<()> {
+    let _guard = crate::official_login::native_auth_selection_write_guard()?;
+    let settings = SettingsStore::default().load()?;
+    anyhow::ensure!(
+        !expected_ref.is_empty() && selection_account_ref(&settings) == Some(expected_ref),
+        "登录选择已变化，请刷新后重试"
+    );
+    let home = crate::codex_home::default_codex_home_dir();
+    let selected = gateway_auth(expected_ref)?;
+    repair_metadata_in(&home, &settings, expected_ref, &selected, || {
+        let current = SettingsStore::default().load()?;
+        anyhow::ensure!(
+            selection_account_ref(&current) == Some(expected_ref)
+                && !current.chatgpt_compat_enabled
+                && current.active_relay_id == settings.active_relay_id
+                && same_account(&selected, &gateway_auth(expected_ref)?),
+            "登录选择已变化，请刷新后重试"
+        );
+        Ok(())
+    })
+}
+
+fn repair_metadata_in(
+    home: &Path, settings: &BackendSettings, expected_ref: &str, selected: &str,
+    check_selection: impl FnOnce() -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let live = read_auth(home)?.context("当前没有原生登录")?;
+    anyhow::ensure!(
+        crate::official_login::official_login_from_auth_contents(selected).is_some()
+            && same_account(&live, selected)
+            && can_repair_chatgpt_metadata(settings, &live, Some(expected_ref)),
+        "当前登录已变化或无需修复，请刷新后重试"
+    );
+    let mut object = auth_object(&live)?;
+    crate::official_login::ensure_chatgpt_auth_metadata(&mut object);
+    let updated = format!("{}\n", serde_json::to_string_pretty(&object)?);
+    check_selection()?;
+    anyhow::ensure!(
+        read_auth(home)?.as_deref() == Some(live.as_str()),
+        "原生登录已被其他进程更新，已停止修复，请重试"
+    );
+    crate::settings::atomic_write(&home.join("auth.json"), updated.as_bytes())
+}
+
+/// 只给可识别的本机真实账号一个进程内版本号。不给 UI 发送凭据或持久指纹。
+pub fn current_login_revision(live: &str) -> Option<String> {
+    use std::hash::{BuildHasher, RandomState};
+    static STATE: std::sync::OnceLock<RandomState> = std::sync::OnceLock::new();
+    crate::official_login::official_login_from_auth_contents(live)?;
+    if !same_account(live, live) { return None; }
+    Some(format!("{:016x}", STATE.get_or_init(RandomState::new).hash_one(live)))
+}
+
+fn preserve_current_login(
+    store: &GatewayStore, settings: &BackendSettings, live: &str, revision: &str,
+) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        !settings.chatgpt_compat_enabled && current_login_revision(live).as_deref() == Some(revision),
+        "当前桌面登录已变化或无法识别，请刷新账号后重试"
+    );
+    // 用户只授权保存桌面登录。将 OAuth 字段投影到空对象，避免把中转 Key 和第三方字段带入账号库。
+    let oauth = merge_selected_auth("{}", Some(live))?;
+    preserve_auth(store, settings, &oauth)?.context("未发现可保存的真实 ChatGPT 登录")
+}
+
+/// 明确点击「应用」后才收录本机登录。与普通账号选择共用同一把锁与写前校验。
+pub fn select_current_native_login(revision: &str) -> anyhow::Result<()> {
+    set_native_auth_selection_inner(None, Some(revision))
+}
+
 pub fn set_native_auth_selection(account_ref: Option<&str>) -> anyhow::Result<()> {
+    set_native_auth_selection_inner(account_ref, None)
+}
+
+fn set_native_auth_selection_inner(account_ref: Option<&str>, revision: Option<&str>) -> anyhow::Result<()> {
     let home = crate::codex_home::default_codex_home_dir();
     let _guard = crate::official_login::native_auth_selection_write_guard()?;
     let settings_store = SettingsStore::default();
@@ -637,11 +723,14 @@ pub fn set_native_auth_selection(account_ref: Option<&str>) -> anyhow::Result<()
     let auth_path = home.join("auth.json");
     let previous_auth = read_auth(&home)?;
     let gateway = GatewayStore::default();
-    preserve_auth(
-        &gateway,
-        &settings,
-        previous_auth.as_deref().unwrap_or_default(),
-    )?;
+    let live = previous_auth.as_deref().unwrap_or_default();
+    let current_ref = if let Some(revision) = revision {
+        Some(preserve_current_login(&gateway, &settings, live, revision)?)
+    } else {
+        preserve_auth(&gateway, &settings, live)?;
+        None
+    };
+    let account_ref = current_ref.as_deref().or(account_ref);
     let selected_auth = account_ref
         .map(|account_ref| gateway_auth(account_ref.trim()))
         .transpose()?;
@@ -698,6 +787,79 @@ mod tests {
             }
         })
         .to_string()
+    }
+
+    fn selected_gateway_settings() -> BackendSettings {
+        BackendSettings {
+            active_relay_id: crate::gateway::apply::CODEX_GATEWAY_RELAY_ID.into(),
+            native_auth_selection: Some(NativeAuthSelection::Account { account_ref: "account".into() }),
+            chatgpt_compat_enabled: false,
+            ..Default::default()
+        }
+    }
+
+    fn old_login() -> Value {
+        let mut live: Value = serde_json::from_str(&auth("person", 3)).unwrap();
+        live["auth_mode"] = json!("apikey");
+        live["OPENAI_API_KEY"] = json!("proxy-only");
+        live["unrelated"] = json!({"hello": 1});
+        live.as_object_mut().unwrap().remove("last_refresh");
+        live
+    }
+
+    #[test]
+    fn repairs_only_metadata_preserving_live_tokens_proxy_and_other_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("auth.json");
+        let mut live = old_login();
+        let settings = selected_gateway_settings();
+        std::fs::write(&path, live.to_string()).unwrap();
+        assert!(can_repair_chatgpt_metadata(&settings, &live.to_string(), Some("account")));
+        repair_metadata_in(tmp.path(), &settings, "account", &auth("person", 1), || Ok(())).unwrap();
+        let result = read_auth(tmp.path()).unwrap().unwrap();
+        assert!(!can_repair_chatgpt_metadata(&settings, &result, Some("account")));
+        let updated: Value = serde_json::from_str(&result).unwrap();
+        assert!(!updated["last_refresh"].as_str().unwrap().is_empty());
+        live["auth_mode"] = json!("chatgpt");
+        live["last_refresh"] = updated["last_refresh"].clone();
+        assert_eq!(updated, live);
+    }
+
+    #[test]
+    fn metadata_repair_rejects_other_identity_non_oauth_and_unmanaged_states() {
+        let mut settings = selected_gateway_settings();
+        let live = old_login().to_string();
+        for actual in [None, Some("other")] {
+            assert!(!can_repair_chatgpt_metadata(&settings, &live, actual));
+        }
+        let mut other_mode = old_login();
+        other_mode["auth_mode"] = json!("externalToken");
+        for invalid in [other_mode, json!({"OPENAI_API_KEY":"api-only"}), json!({})] {
+            assert!(!can_repair_chatgpt_metadata(&settings, &invalid.to_string(), Some("account")));
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("auth.json"), &live).unwrap();
+        assert!(repair_metadata_in(tmp.path(), &settings, "account", &auth("other", 2), || Ok(())).is_err());
+        assert_eq!(read_auth(tmp.path()).unwrap().unwrap(), live);
+        settings.chatgpt_compat_enabled = true;
+        assert!(!can_repair_chatgpt_metadata(&settings, &live, Some("account")));
+        settings.chatgpt_compat_enabled = false;
+        settings.active_relay_id.clear();
+        assert!(!can_repair_chatgpt_metadata(&settings, &live, Some("account")));
+    }
+
+    #[test]
+    fn metadata_repair_aborts_if_file_changed_while_confirming_selection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("auth.json");
+        let fresh = auth("person", 4);
+        std::fs::write(&path, old_login().to_string()).unwrap();
+        let result = repair_metadata_in(tmp.path(), &selected_gateway_settings(), "account", &auth("person", 1), || {
+            std::fs::write(&path, &fresh)?;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(read_auth(tmp.path()).unwrap().unwrap(), fresh);
     }
 
     #[test]
@@ -802,6 +964,36 @@ mod tests {
             &gateway.provider(&account_ref).unwrap().relay.auth_contents,
             &auth("alice", 1)
         ));
+    }
+
+    #[test]
+    fn saving_a_desktop_login_requires_the_same_live_revision_and_omits_relay_keys() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = GatewayStore::at(temp.path().join("gateway.json"));
+        let settings = BackendSettings::default();
+        let live = old_login().to_string();
+        let revision = current_login_revision(&live).unwrap();
+        assert_eq!(revision.len(), 16);
+        assert!(current_login_revision(r#"{"OPENAI_API_KEY":"only"}"#).is_none());
+        assert!(preserve_current_login(&store, &settings, &auth("person", 4), &revision).is_err());
+        assert!(preserve_current_login(&store, &settings, &auth("other", 3), &revision).is_err());
+        assert!(store.load().unwrap().providers.is_empty());
+        let id = preserve_current_login(&store, &settings, &live, &revision).unwrap();
+        let repeated = preserve_current_login(&store, &settings, &live, &revision).unwrap();
+        assert_eq!(id, repeated);
+        let gateway = store.load().unwrap();
+        assert_eq!(gateway.providers.len(),1);
+        let provider = gateway.provider(&id).unwrap();
+        assert!(!provider.enabled);
+        let stored = &provider.relay.auth_contents;
+        assert!(same_credential_generation(&live,stored));
+        assert!(!stored.contains("OPENAI_API_KEY"));
+        assert!(!stored.contains("proxy-only"));
+        assert!(!stored.contains("unrelated"));
+        let projected = merge_selected_auth(&live,Some(stored)).unwrap();
+        let updated: Value = serde_json::from_str(&projected).unwrap();
+        assert_eq!(updated["OPENAI_API_KEY"],"proxy-only");
+        assert_eq!(updated["auth_mode"],"chatgpt");
     }
 
     #[test]

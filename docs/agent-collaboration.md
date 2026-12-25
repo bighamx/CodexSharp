@@ -13,7 +13,7 @@ Codex # 最左侧的「Agent 协作」入口提供「子 Agent 设置」。日�
    - 「让 Claude Code 审核刚才的改动。」
    - 「把这项调查交给默认子 Agent，完成后汇总给我。」
 
-明确点名 DeepSeek、Claude Code、另一个 Codex 或 Google Antigravity（Antigravity/反重力）时，委派到对应 Agent；未点名时优先使用指定角色的执行器，未配置的角色沿用默认 Agent。目标不可用时不会擅自换成其他 Agent。
+明确点名 DeepSeek、Claude Code、另一个 Codex、Google Antigravity（Antigravity/反重力）、WorkBuddy 或 TRAE 时，委派到对应 Agent；未点名时优先使用指定角色的执行器，未配置的角色沿用默认 Agent。目标不可用时不会擅自换成其他 Agent。
 
 Codex 获得异步任务 ID 后可以继续独立工作，再通过等待或查询工具取得终态和答案，在原对话中向用户汇报。仅提交成功不能当作执行成功。
 
@@ -74,6 +74,31 @@ DSH headless 默认使用环境凭据。若已在 DeepSeek Harness 中登录或�
 
 升级后若 Codex 仍连接旧版 MCP 进程，请在新版管理器中点击「一键接入并刷新」，让后续委派使用新版执行器及配置。
 
+## WorkBuddy Code 和 TRAE CLI
+
+两项默认关闭，适合把问题交给已安装并登录的官方命令行客户端处理。先在「子 Agent」里启用目标，路径留空时自动查找，模型留空沿用该客户端设置。使用当前版本的官方 CLI，桌面程序的快捷方式无法收发任务。
+
+| 目标 | 执行方式 | 续聊标识 |
+| --- | --- | --- |
+| [WorkBuddy Code](https://www.workbuddy.ai/docs/zh/cli/cli-reference) | `codebuddy` 以 plan 模式接收标准输入，禁用内置工具并限制 MCP 加载。请把要分析的材料直接写进提示词。 | 根任务 `session_id` |
+| [TRAE CLI](https://docs.trae.cn/cli_non-interactive-execution?lang=zh) | `traecli exec` 在只读沙箱中执行，允许读取工作区。 | `thread.started` 返回的 `thread_id` |
+
+例如在已接入 MCP 的 Codex 或 Claude Code 里说「请让 TRAE 只读检查这个项目的构建说明」。客户端使用 `delegate_task` 并传入 `agentId: "trae"`、完整提示词和绝对工作目录。指定 WorkBuddy 时使用 `agentId: "workbuddy"`。批准任务前核对所选目录、内容与目标账号，CLI 可能把相关内容发给它配置的服务。收到明确的成功事件、非空答案及有效会话标识并正常退出后才报告成功。继续会话时使用原任务 ID，返回不同会话或结果不完整时不自动重发。
+
+### 从另一个 Agent 指定模型提问（#3779）
+
+接入协作 MCP 的客户端可以调用 `ask_model`。举例，在 Codex 或 Claude Code 中说「请用 TRAE 的某某模型单次回答以下问题，只发送引号里的文字」，把“某某模型”换成目标 CLI 中可用的模型 ID。MCP 只接受以下三个字段，示例的模型 ID 需要替换。
+
+```json
+{"agentId":"trae","model":"your-model-id","prompt":"请比较这两种实现的边界条件……"}
+```
+
+- 目标仅限 `workbuddy` 或 `trae`，均须先启用。管理器列出本次模型和问题，需逐次手动确认。自动批准及普通任务的批准不会放行。按返回的 `taskId` 用 `wait_task` 或 `get_task` 取答案。切勿因等候超时重复提交。
+- 模型随问题一同保存，以 `--model` 交给对应 CLI，不改其他任务的默认值。问答使用新建的空目录，不接受工作区或续聊参数。WorkBuddy 禁用内置工具，限一轮。TRAE 使用只读沙箱及 `--ephemeral`。空目录减少项目上下文，不能限制 CLI 自身的全部读取行为。管理器仍保留任务历史，CLI 配置、插件、授权及数据处理规则仍然适用。
+- [WorkBuddy CLI 参数](https://www.workbuddy.ai/docs/zh/cli/cli-reference)和 [TRAE CLI 非交互执行](https://docs.trae.cn/cli_non-interactive-execution?lang=zh)说明了相应入口。仅在账号与组织允许时使用。此方式可在当前对话里询问另一模型，不提供会员账号转发服务，也不会把对方模型加入主 Agent 的原生模型列表。
+
+模型可用性、积分和费用取决于目标 CLI 的登录和模型。此入口不导出客户端凭据，也不把积分转成其它 Agent 的 API Key。
+
 ## Google Antigravity
 
 Google Antigravity 的任务使用 `agy --input-format stream-json --output-format stream-json`；提示词通过 stdin 的 `{"event":"user","message":{"content":"…"}}` 输入。CLI 返回的根 `conversation_id` 用于续聊，只有 `result.status=SUCCESS` 且有 `result.response` 才会标记任务完成。
@@ -114,7 +139,8 @@ cargo test -p codex-plus-core --lib antigravity_live_adapter_round_trip_and_cont
 | `delegate_to_claude_code` | 用户点名 Claude Code 时委派 |
 | `delegate_to_codex` | 委派给另一个 Codex CLI |
 | `delegate_to_antigravity` | 委派给 Google Antigravity 官方 `agy` CLI |
-| `delegate_task` | 点名优先，未点名时按 `role` 选择执行器或沿用默认子 Agent |
+| `ask_model` | 显式指定 WorkBuddy Code 或 TRAE CLI 模型单次问答，每次手动批准 |
+| `delegate_task` | 可传 `agentId` 点名（含 `workbuddy`、`trae`），未点名时按 `role` 选择执行器或沿用默认子 Agent |
 | `send_task` | 异步派发，返回 `taskId` |
 | `wait_task` | 每次最多等待 30 秒，返回终态或仍在执行的状态 |
 | `get_task` | 按 `taskId` 查询进度、最终答案和原生会话 ID |

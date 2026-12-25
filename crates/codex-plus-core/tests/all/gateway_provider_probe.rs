@@ -219,6 +219,7 @@ async fn success_reports_reply_and_timings_without_touching_routing_state() {
     let key = KeyRef {
         relay_id: id.clone(),
         key_id: "key-1".into(),
+        purpose: Default::default(),
         fingerprint: key_pool::fingerprint(KEY_A),
     };
     let limits = gateway(&store).provider(&id).unwrap().key_limits();
@@ -260,6 +261,105 @@ async fn successful_probe_reports_only_the_tested_key_and_model_cooldown() {
 }
 
 #[tokio::test]
+async fn explicit_gemini_retest_only_recovers_the_tested_rate_limit_after_a_complete_reply() {
+    let (listener, base) = listen().await;
+    let (_temp, store, id) = setup(input(
+        "Gemini Rate Recovery", base, RelayProtocol::Gemini, &[KEY_A, KEY_B],
+    ));
+    let gateway = gateway(&store);
+    let keys = key_pool::expand_keys(&gateway.provider(&id).unwrap().relay);
+    let wait = key_pool::FailureClass::RateLimited { retry_after: Some(Duration::from_secs(90)) };
+    for candidate in &keys {
+        for model in ["probe-default", "probe-other"] {
+            key_pool::record_failure(&candidate.key, model, &wait, Instant::now());
+        }
+    }
+    let chunk = |finish: &str| {
+        let candidate = json!({"content":{"parts":[{"text":"OK"}]},"finishReason":finish});
+        reply(200, "text/event-stream", format!("data: {}\n\n", json!({"candidates":[candidate]})))
+    };
+    let upstream = tokio::spawn(serve(listener, vec![
+        chunk("STOP"), chunk("MAX_TOKENS"), chunk("STOP"),
+    ]));
+    for (recover, expected) in [(false, false), (true, false), (true, true)] {
+        let result = probe_with_options(
+            &BackendSettings::default(), &gateway, &id, "probe-default",
+            ProbeOptions { key_id: Some("key-2"), recover_rate_limit: recover, ..Default::default() },
+            Duration::from_secs(5),
+        ).await.unwrap();
+        assert!(result.ok, "{}", result.error);
+        assert_eq!(result.rate_limit_recovered, expected);
+        assert_eq!(result.can_recover_rate_limit, !recover);
+        assert_eq!(result.cooldown_seconds.is_none(), expected);
+    }
+    for candidate in &keys {
+        let cooling = |model| key_pool::cooling_remaining(&candidate.key, model, Instant::now()).is_some();
+        assert_eq!(cooling("probe-default"), candidate.key.key_id != "key-2");
+        assert!(cooling("probe-other"));
+    }
+    assert_eq!(upstream.await.unwrap().len(), 3);
+    key_pool::reset(&id);
+}
+
+#[tokio::test]
+async fn direct_catalog_uses_the_one_off_key_after_balance_denial() {
+    use codex_plus_core::model_catalog::fetch_relay_profile_model_ids;
+    let (listener, base) = listen().await;
+    let (_temp, store, id) = setup(input(
+        "Direct Catalog Key", base, RelayProtocol::Responses, &[KEY_A, KEY_B],
+    ));
+    let original = gateway(&store).provider(&id).unwrap().relay.clone();
+    let upstream = tokio::spawn(serve(listener, vec![
+        reply(403, "application/json", r#"{"error":{"message":"Insufficient account balance"}}"#),
+        reply(200, "application/json", r#"{"data":[{"id":"direct-model"}]}"#),
+    ]));
+    let error = fetch_relay_profile_model_ids(&original).await.unwrap_err().to_string();
+    assert!(error.contains("403") && error.contains("余额"), "{error}");
+    let alternate = original.api_keys[1].clone();
+    let mut lookup = original.clone();
+    lookup.active_api_key_id = alternate.id.clone();
+    lookup.api_key = alternate.api_key.clone();
+    lookup.api_keys = vec![alternate];
+    let (models, _) = fetch_relay_profile_model_ids(&lookup).await.unwrap();
+    assert_eq!(models, ["direct-model"]);
+    let requests = upstream.await.unwrap();
+    assert_eq!(requests.len(), 2);
+    for (req, key) in requests.iter().zip([KEY_A, KEY_B]) {
+        assert!(req.request_line.starts_with("GET /v1/models "));
+        assert!(req.header("authorization").is_some_and(|h| h == format!("Bearer {key}")));
+    }
+    assert_eq!(original.api_keys.len(), 2);
+    assert_eq!(original.selected_api_key().unwrap().api_key, KEY_A);
+}
+
+#[tokio::test]
+async fn catalog_can_retry_with_a_saved_key_without_modifying_the_active_key_or_models() {
+    use codex_plus_core::gateway::model_sync::{catalog_relay, preview_provider_models_with_key};
+    let (listener, base) = listen().await;
+    let (_temp, store, id) = setup(input(
+        "Catalog Scoped Key", base, RelayProtocol::Responses, &[KEY_A, KEY_B],
+    ));
+    let before = gateway(&store).provider(&id).unwrap().relay.clone();
+    let upstream = tokio::spawn(serve(listener, vec![
+        reply(403, "application/json", r#"{"error":{"message":"Insufficient account balance"}}"#),
+        reply(200, "application/json", r#"{"data":[{"id":"working-model"}]}"#),
+    ]));
+    assert!(catalog_relay(&store, &id, Some("removed-key")).is_err());
+    let error = preview_provider_models_with_key(&store, &id, None).await.unwrap_err().to_string();
+    assert!(error.contains("403") && error.contains("余额"), "{error}");
+    assert!(!error.contains(KEY_A) && !error.contains(KEY_B));
+    let preview = preview_provider_models_with_key(&store, &id, Some("key-2")).await.unwrap();
+    assert_eq!(preview.upstream, ["working-model"]);
+    let seen = upstream.await.unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[0].header("authorization").is_some_and(|h| h == format!("Bearer {KEY_A}")));
+    assert!(seen[1].header("authorization").is_some_and(|h| h == format!("Bearer {KEY_B}")));
+    let after = gateway(&store).provider(&id).unwrap().relay.clone();
+    assert_eq!(before.active_api_key_id, after.active_api_key_id);
+    assert_eq!(before.model_list, after.model_list);
+}
+
+#[tokio::test]
 async fn auth_failure_uses_only_the_chosen_key_and_names_it() {
     let (listener, base) = listen().await;
     let (_temp, store, id) = setup(input(
@@ -272,6 +372,7 @@ async fn auth_failure_uses_only_the_chosen_key_and_names_it() {
     let first_key = KeyRef {
         relay_id: id.clone(),
         key_id: "key-1".into(),
+        purpose: Default::default(),
         fingerprint: key_pool::fingerprint(KEY_A),
     };
     key_pool::record_success(&first_key, "", Some("probe-conversation"));
